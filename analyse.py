@@ -1,0 +1,1634 @@
+#!/usr/bin/env python3
+"""Pose analysis for pool freediving videos.
+
+Reads an overhead pool video, runs MediaPipe Pose over every frame, writes an
+annotated mp4 and (unless --overlay-only) a CSV of detected pull / kick / turn
+events plus a summary of glide times, strokes per lap and tempo.
+
+Videos are personal data. Nothing here uploads, and nothing is written outside
+output/. See CONTRIBUTING.md.
+
+Usage:
+    python analyse.py videos/session.mp4 --overlay-only
+    python analyse.py videos/session.mp4
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+import tempfile
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+from scipy.signal import find_peaks, savgol_filter
+
+# ---------------------------------------------------------------------------
+# CONFIG - these are the knobs we expect to change once we have real pool
+# footage. Everything below this block should stay untouched during tuning.
+# ---------------------------------------------------------------------------
+
+# -- Pose model ------------------------------------------------------------
+# The MediaPipe wheels we can install here ship the Tasks API only, so there is
+# no `model_complexity` argument any more. The model bundles map onto it
+# directly: lite=0, full=1, heavy=2. We use heavy, as agreed: underwater
+# footage is the hard case, so take the slow model.
+# See requirements.txt for why the version is pinned where it is.
+MODEL_VARIANT = "heavy"
+MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+    f"pose_landmarker_{MODEL_VARIANT}/float16/latest/"
+    f"pose_landmarker_{MODEL_VARIANT}.task"
+)
+MODEL_PATH = Path(__file__).parent / "models" / f"pose_landmarker_{MODEL_VARIANT}.task"
+
+# Kept deliberately low: a submerged diver through rippled water is exactly the
+# case the model was not trained on. We would rather see a shaky skeleton and
+# judge it than see nothing and conclude "no diver".
+MIN_DETECTION_CONFIDENCE = 0.3
+MIN_PRESENCE_CONFIDENCE = 0.3
+MIN_TRACKING_CONFIDENCE = 0.3
+
+# -- Step-0 gate -----------------------------------------------------------
+# Below this detection rate on well-filmed footage, stop and reconsider the
+# model. Do not tune the thresholds below on top of landmarks this bad.
+MIN_DETECTION_RATE = 0.70
+# A landmark under this visibility is treated as "not really seen".
+VISIBILITY_FLOOR = 0.5
+
+# -- Smoothing -------------------------------------------------------------
+SMOOTH_WINDOW_FRAMES = 15  # Savitzky-Golay window (forced odd, clipped to length)
+SMOOTH_POLYORDER = 2
+
+# -- KICK: peaks in knee-extension angular velocity -------------------------
+# Peaks are found per leg and then merged, so this works for both the symmetric
+# DNF/monofin kick (both knees extend together, the two peaks merge into one)
+# and an alternating bifin flutter (the peaks stay apart and are counted
+# separately). Raise KICK_MERGE_S if a symmetric kick is being double-counted.
+KICK_MIN_ANGULAR_VELOCITY = 42.0  # deg/s, peak height on the extension phase.
+                                  # Calibrated against the first count test
+                                  # (20-9, two bifin windows, human-counted):
+                                  # 60 halved a relaxed flutter; 42 lands within
+                                  # 10% on both swimmers. Recount before touching.
+KICK_MIN_INTERVAL_S = 0.35        # no two kicks closer than this
+KICK_MIN_PROMINENCE = 30.0        # deg/s above the surrounding signal
+KICK_MERGE_S = 0.15               # two legs peaking within this = one kick
+
+# -- PULL: wrist travel along the body axis --------------------------------
+# Signal is the mean wrist position projected on the hip->shoulder axis,
+# divided by torso length (so it is unitless and camera-distance proof).
+# A pull ends when the hands arrive at the hips: a minimum of that signal.
+PULL_MIN_PROMINENCE = 0.25        # torso lengths of travel in the cycle
+PULL_MIN_INTERVAL_S = 0.60        # no two pulls closer than this
+# A pull is a CYCLE: reach forward, then hands to the hips. Hands that merely sit
+# at the hips while the body rolls with the kicks make minima too, and the count
+# test (20-9) caught three of those, one at confidence 1.00. So a minimum only
+# counts if the wrists actually came down from a reach shortly before it.
+PULL_MIN_REACH_TRAVEL_TORSOS = 0.5  # required drop from the preceding reach
+PULL_REACH_LOOKBACK_S = 2.0         # how far back the reach may lie
+
+# -- Camera motion ---------------------------------------------------------
+# Handheld footage pans and rolls, which rotates the body axis in the image
+# without the diver turning at all. We estimate the frame-to-frame rotation of
+# the background with optical flow and subtract it before looking for turns.
+# Set this off only to see how bad the raw signal is.
+COMPENSATE_CAMERA_ROTATION = True
+CAMERA_TRACK_WIDTH = 480          # frames are downscaled to this for tracking
+CAMERA_MIN_FEATURES = 12          # below this we assume no reliable estimate
+
+# A diver cannot teleport. A detection that lands far from the previous one is
+# the model locking onto something else: a floor marking, a shadow (both seen on
+# real footage, 19-9). Rejected frames count as undetected; a genuinely new
+# position is believed once it stays put for TELEPORT_RECOVER_FRAMES frames.
+TELEPORT_MAX_STEP_TORSOS = 0.35   # mid-hip movement per frame, in torso lengths;
+                                  # real hips move ~0.06 torso/frame (measured 19-9)
+TELEPORT_MAX_GAP_FRAMES = 5       # movement allowance stops growing past this gap
+TELEPORT_RECOVER_FRAMES = 15      # consistent frames at a new spot before belief
+TELEPORT_RECOVER_MOVE_TORSOS = 0.4  # and the new spot must have SWUM this far NET
+                                    # (endpoint to endpoint, pool-relative): jitter
+                                    # on a static object walks far but goes nowhere
+
+# Freedivers swim head-first. Frame-to-frame continuity fixes individual
+# head-for-feet swaps but keeps a systematic inversion (91.5% swaps on one real
+# straight-overhead clip, 19-9), so the pool-relative motion of the hips decides
+# which end leads. Camera translation is subtracted first: a filmer walking
+# along with the diver makes the hips stand still in frame while the pool moves.
+HEADING_MIN_SPEED_TORSOS = 0.02   # per frame; slower says nothing about heading
+HEADING_MIN_EVIDENCE_S = 1.0      # need at least this much moving footage
+
+# -- TURN: body axis rotating through the wall ------------------------------
+TURN_ROTATION_WINDOW_S = 1.2      # window the rotation is measured over
+TURN_MIN_ROTATION_DEG = 110.0     # rotation within that window to count as a turn
+TURN_MIN_INTERVAL_S = 4.0         # a lap is never shorter than this
+# A rotation alone is not a wall turn. A real turn leaves the heading reversed
+# and the diver swimming on; a diver surfacing rotates too, but pitches upright
+# (the apparent torso collapses from above) and stops stroking. Candidates that
+# rotate without persisting are wobble and are dropped; candidates that persist
+# but pitch upright or stop swimming are labelled SURFACE, which never splits laps.
+TURN_PERSIST_MIN_DEG = 120.0      # heading change that must remain afterwards
+TURN_PERSIST_NEAR_S = 1.0         # persistence is measured between these two
+TURN_PERSIST_FAR_S = 2.5          # offsets before and after the candidate
+TURN_MIN_TORSO_SHARE = 0.6        # apparent torso under this share of the clip
+                                  # median = the diver is pitching, not turning
+TURN_STROKE_AFTER_S = 5.0         # a stroke must follow within this, or the
+                                  # "turn" ended the swim
+
+# -- Data quality thresholds ------------------------------------------------
+# What separates a clip you can read attempt numbers off from one you cannot.
+# Derived from the first two real test clips, so revisit them as more come in.
+QUALITY_MAX_CAMERA_ROTATION = 45.0   # deg over the clip before we complain
+QUALITY_MAX_FLIP_SHARE = 0.05        # share of frames with a head/feet swap
+QUALITY_MIN_ATTEMPT_S = 20.0         # shorter, and start/middle/end mean little
+
+# -- ATTEMPTS: the unit a coach actually thinks in --------------------------
+# One clip can hold a warm-up, three attempts and a lot of standing at the wall.
+# An attempt is a run of strokes with no long silence in it. The rest between
+# attempts is far longer than any glide inside one, which is what separates them.
+ATTEMPT_MAX_STROKE_GAP_S = 8.0    # silence longer than this ends the attempt
+ATTEMPT_MIN_STROKES = 4           # fewer strokes than this is not an attempt
+GLIDE_MIN_S = 0.8                 # a gap between strokes counts as glide above this
+
+# How an attempt is split for the start / middle / end comparison. A finish
+# burst in a one-minute dive lasts ten to fifteen seconds, so an even third
+# dilutes it with the steady swimming before it. Use (1/3, 1/3, 1/3) to go back
+# to even thirds. The three numbers must add up to 1.
+PHASE_SPLIT = (0.20, 0.60, 0.20)
+
+# -- Athlete history -------------------------------------------------------
+# One file per person, appended to over sessions, so improvement is visible
+# rather than remembered. This is a personal data record by definition: the
+# directory is gitignored, the label is whatever the coach picks locally, and
+# the mapping from label to person never leaves this laptop.
+ATHLETES_DIR = Path(__file__).parent / "athletes"
+
+# -- Overlay ---------------------------------------------------------------
+EVENT_FLASH_S = 0.45              # how long an event name stays on screen
+TIMELINE_HEIGHT_PX = 54
+OUTPUT_CRF = 20                   # ffmpeg quality, lower is better
+
+EVENT_COLOURS = {                 # BGR
+    "PULL": (255, 190, 60),
+    "KICK": (90, 220, 120),
+    "TURN": (70, 130, 255),
+    "SURFACE": (190, 190, 190),   # a rotation that ended the swim, not a lap
+}
+
+# ---------------------------------------------------------------------------
+# Landmark indices (MediaPipe Pose, 33 points)
+# ---------------------------------------------------------------------------
+
+NOSE = 0
+L_SHOULDER, R_SHOULDER = 11, 12
+L_ELBOW, R_ELBOW = 13, 14
+L_WRIST, R_WRIST = 15, 16
+L_HIP, R_HIP = 23, 24
+L_KNEE, R_KNEE = 25, 26
+L_ANKLE, R_ANKLE = 27, 28
+
+BODY_PARTS = {
+    "head":      [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    "shoulders": [L_SHOULDER, R_SHOULDER],
+    "elbows":    [L_ELBOW, R_ELBOW],
+    "wrists":    [L_WRIST, R_WRIST],
+    "hands":     [17, 18, 19, 20, 21, 22],
+    "hips":      [L_HIP, R_HIP],
+    "knees":     [L_KNEE, R_KNEE],
+    "ankles":    [L_ANKLE, R_ANKLE],
+    "feet":      [29, 30, 31, 32],
+}
+
+# Joints each signal actually leans on, used to score event confidence.
+SIGNAL_JOINTS = {
+    "KICK": [L_HIP, R_HIP, L_KNEE, R_KNEE, L_ANKLE, R_ANKLE],
+    "PULL": [L_SHOULDER, R_SHOULDER, L_WRIST, R_WRIST, L_HIP, R_HIP],
+    "TURN": [L_SHOULDER, R_SHOULDER, L_HIP, R_HIP],
+    "SURFACE": [L_SHOULDER, R_SHOULDER, L_HIP, R_HIP],
+}
+
+
+# ---------------------------------------------------------------------------
+# Environment
+# ---------------------------------------------------------------------------
+
+def find_ffmpeg() -> str | None:
+    """Return the ffmpeg binary, or None. We encode without it if we must."""
+    return shutil.which("ffmpeg")
+
+
+def ensure_model() -> Path:
+    """Download the pose model bundle once. It is gitignored, it is not our code."""
+    if MODEL_PATH.exists():
+        return MODEL_PATH
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Pose model not found, downloading {MODEL_VARIANT} bundle (~30MB) ...")
+    tmp = MODEL_PATH.with_suffix(".task.part")
+    urllib.request.urlretrieve(MODEL_URL, tmp)
+    tmp.rename(MODEL_PATH)
+    print(f"  saved to {MODEL_PATH}")
+    return MODEL_PATH
+
+
+# ---------------------------------------------------------------------------
+# Pass 1: landmarks
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Track:
+    """Per-frame landmark data for one video."""
+    xy: np.ndarray          # (T, 33, 2) pixel coords, gaps linearly interpolated
+    visibility: np.ndarray  # (T, 33) 0..1, zero on frames with no detection
+    detected: np.ndarray    # (T,) bool
+    camera_angle: np.ndarray  # (T,) deg, cumulative rotation of the camera
+    camera_step: np.ndarray   # (T, 2) px, per-frame translation of the background
+    fps: float
+    width: int
+    height: int
+    start_frame: int = 0    # offset into the source video, for --from
+
+    @property
+    def n_frames(self) -> int:
+        return len(self.detected)
+
+    @property
+    def detection_rate(self) -> float:
+        return float(self.detected.mean()) if self.n_frames else 0.0
+
+    def times(self) -> np.ndarray:
+        return (np.arange(self.n_frames) + self.start_frame) / self.fps
+
+    def time_of(self, frame: int) -> float:
+        """Timestamp in the SOURCE video, so a fragment's numbers still line up
+        with the footage a coach scrubs through."""
+        return (frame + self.start_frame) / self.fps
+
+
+def _landmark_value(lm, attr: str) -> float:
+    value = getattr(lm, attr, None)
+    return float(value) if value is not None else 0.0
+
+
+def extract_track(video_path: Path, from_s: float | None = None,
+                  to_s: float | None = None) -> Track:
+    """Run MediaPipe Pose over every frame in the window. This is the slow pass."""
+    from mediapipe.tasks.python import BaseOptions
+    from mediapipe.tasks.python.vision import (
+        PoseLandmarker,
+        PoseLandmarkerOptions,
+        RunningMode,
+    )
+    import mediapipe as mp
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        sys.exit(f"Could not open video: {video_path}")
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+
+    start_frame = int(round((from_s or 0.0) * fps))
+    end_frame = int(round(to_s * fps)) if to_s is not None else None
+    if start_frame > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+    if end_frame is not None:
+        total = max(0, end_frame - start_frame)
+    elif total:
+        total = max(0, total - start_frame)
+
+    options = PoseLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=str(ensure_model())),
+        running_mode=RunningMode.VIDEO,
+        num_poses=1,
+        min_pose_detection_confidence=MIN_DETECTION_CONFIDENCE,
+        min_pose_presence_confidence=MIN_PRESENCE_CONFIDENCE,
+        min_tracking_confidence=MIN_TRACKING_CONFIDENCE,
+    )
+
+    xy_rows: list[np.ndarray] = []
+    vis_rows: list[np.ndarray] = []
+    detected: list[bool] = []
+    camera_steps: list[tuple[float, float, float]] = []
+    camera = _CameraRotationEstimator(width) if COMPENSATE_CAMERA_ROTATION else None
+
+    window = ""
+    if start_frame or end_frame is not None:
+        stop = f"{end_frame / fps:.1f}s" if end_frame is not None else "end"
+        window = f", window {start_frame / fps:.1f}s to {stop}"
+    print(f"Reading {video_path.name}: {width}x{height}, {fps:.2f} fps"
+          + (f", {total} frames" if total else "") + window)
+
+    with PoseLandmarker.create_from_options(options) as landmarker:
+        index = 0
+        while True:
+            if end_frame is not None and start_frame + index >= end_frame:
+                break
+            ok, frame = cap.read()
+            if not ok:
+                break
+            camera_steps.append(camera.update(frame) if camera else (0.0, 0.0, 0.0))
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            timestamp_ms = int(index * 1000.0 / fps)
+            result = landmarker.detect_for_video(image, timestamp_ms)
+
+            if result.pose_landmarks:
+                lms = result.pose_landmarks[0]
+                xy_rows.append(np.array(
+                    [[lm.x * width, lm.y * height] for lm in lms], dtype=np.float64))
+                vis_rows.append(np.array(
+                    [max(_landmark_value(lm, "visibility"),
+                         _landmark_value(lm, "presence")) for lm in lms],
+                    dtype=np.float64))
+                detected.append(True)
+            else:
+                xy_rows.append(np.full((33, 2), np.nan))
+                vis_rows.append(np.zeros(33))
+                detected.append(False)
+
+            index += 1
+            if index % 100 == 0:
+                suffix = f"/{total}" if total else ""
+                print(f"  frame {index}{suffix} ...", end="\r", flush=True)
+    cap.release()
+    print(" " * 40, end="\r")
+
+    if not detected:
+        sys.exit(f"No frames read from {video_path}")
+
+    xy = np.array(xy_rows)
+    visibility = np.array(vis_rows)
+    detected_arr = np.array(detected)
+    steps = np.array(camera_steps)
+    detected_arr, teleports = _reject_teleports(xy, detected_arr, steps[:, 1:])
+    if teleports:
+        visibility[~detected_arr] = 0.0
+        print(f"  rejected {teleports} detections that jumped away from the diver "
+              "(the model locking onto a floor marking or shadow)")
+    xy = _interpolate_gaps(xy, detected_arr)
+    return Track(xy=xy, visibility=visibility,
+                 detected=detected_arr,
+                 camera_angle=np.cumsum(steps[:, 0]),
+                 camera_step=steps[:, 1:],
+                 fps=fps, width=width, height=height, start_frame=start_frame)
+
+
+def _reject_teleports(xy: np.ndarray, detected: np.ndarray,
+                      camera_step: np.ndarray) -> tuple[np.ndarray, int]:
+    """Mark detections that jump implausibly far from the previous one as
+    undetected. A swimming diver moves well under a torso length per frame; a
+    landing on a floor marking arrives in one jump.
+
+    All positions are pool-relative (the background's own translation is taken
+    back out), so a panning or walking camera does not read as movement. A jump
+    is believed as a genuine re-acquisition only when the new spot has both
+    lasted TELEPORT_RECOVER_FRAMES frames and SWUM at least
+    TELEPORT_RECOVER_MOVE_TORSOS pool-relative: a diver picked up elsewhere
+    moves; a floor marking never does, however long the model stares at it."""
+    out = detected.copy()
+    mid_hip = (xy[:, L_HIP] + xy[:, R_HIP]) / 2.0
+    mid_shoulder = (xy[:, L_SHOULDER] + xy[:, R_SHOULDER]) / 2.0
+    torso = np.linalg.norm(mid_shoulder - mid_hip, axis=1)
+    pos = mid_hip - np.cumsum(camera_step, axis=0)
+    last = None
+    pending: list[int] = []
+    rejected = 0
+    for i in np.where(detected)[0]:
+        if np.isnan(pos[i]).any():
+            out[i] = False
+            continue
+        if last is None:
+            last = i
+            continue
+        ref_torso = torso[last] if np.isfinite(torso[last]) and torso[last] > 1.0 else 60.0
+        step_cap = TELEPORT_MAX_STEP_TORSOS * ref_torso
+        allowed = step_cap * min(i - last, TELEPORT_MAX_GAP_FRAMES)
+        if float(np.linalg.norm(pos[i] - pos[last])) <= allowed:
+            last = i
+            pending = []
+            continue
+        # A jump. Track the run at the new spot and see if it behaves like a diver.
+        if pending and float(np.linalg.norm(pos[i] - pos[pending[-1]])) <= (
+                step_cap * min(i - pending[-1], TELEPORT_MAX_GAP_FRAMES)):
+            pending.append(i)
+            net = float(np.linalg.norm(pos[pending[-1]] - pos[pending[0]]))
+            if (len(pending) >= TELEPORT_RECOVER_FRAMES
+                    and net >= TELEPORT_RECOVER_MOVE_TORSOS * ref_torso):
+                last = i  # believe the new position; the run-up stays rejected
+                pending = []
+                continue
+        else:
+            pending = [i]
+        out[i] = False
+        rejected += 1
+    return out, rejected
+
+
+class _CameraRotationEstimator:
+    """Frame-to-frame rotation (degrees) and translation (full-res pixels) of
+    the background.
+
+    Features are tracked with sparse optical flow and fitted with a RANSAC
+    similarity transform. The diver is a small part of the frame, so the
+    dominant motion RANSAC finds is the camera, not the swimmer. The
+    translation matters for the heading prior: subtracting it turns hip motion
+    in the frame into motion relative to the pool, which still works when the
+    filmer walks along with the diver.
+    """
+
+    def __init__(self, width: int):
+        self.scale = min(1.0, CAMERA_TRACK_WIDTH / max(1, width))
+        self.previous: np.ndarray | None = None
+
+    def update(self, frame: np.ndarray) -> tuple[float, float, float]:
+        small = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if self.scale < 1.0:
+            small = cv2.resize(small, None, fx=self.scale, fy=self.scale)
+        step = (0.0, 0.0, 0.0)
+        if self.previous is not None:
+            step = self._motion(self.previous, small)
+        self.previous = small
+        return step
+
+    def _motion(self, previous: np.ndarray, current: np.ndarray) -> tuple[float, float, float]:
+        points = cv2.goodFeaturesToTrack(previous, maxCorners=300,
+                                         qualityLevel=0.01, minDistance=8)
+        if points is None or len(points) < CAMERA_MIN_FEATURES:
+            return 0.0, 0.0, 0.0
+        moved, status, _ = cv2.calcOpticalFlowPyrLK(previous, current, points, None)
+        if moved is None:
+            return 0.0, 0.0, 0.0
+        keep = status.ravel() == 1
+        if keep.sum() < CAMERA_MIN_FEATURES:
+            return 0.0, 0.0, 0.0
+        matrix, _ = cv2.estimateAffinePartial2D(points[keep], moved[keep],
+                                                method=cv2.RANSAC,
+                                                ransacReprojThreshold=3.0)
+        if matrix is None:
+            return 0.0, 0.0, 0.0
+        angle = float(np.degrees(np.arctan2(matrix[1, 0], matrix[0, 0])))
+        return angle, float(matrix[0, 2] / self.scale), float(matrix[1, 2] / self.scale)
+
+
+def _interpolate_gaps(xy: np.ndarray, detected: np.ndarray) -> np.ndarray:
+    """Fill frames without a detection by linear interpolation.
+
+    This keeps the derivative signals from spiking at every gap. Events landing
+    inside a gap are penalised later via the detection-density confidence term,
+    so interpolated stretches cannot quietly become "detected" strokes.
+    """
+    if not detected.any():
+        return np.zeros_like(xy)
+    frames = np.arange(len(detected))
+    good = np.where(detected)[0]
+    out = xy.copy()
+    for joint in range(xy.shape[1]):
+        for axis in range(xy.shape[2]):
+            out[:, joint, axis] = np.interp(frames, good, xy[good, joint, axis])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The step-0 tracking report
+# ---------------------------------------------------------------------------
+
+def print_tracking_report(track: Track, video_path: Path) -> bool:
+    """Print the step-0 verdict. Returns True if the footage passes the gate."""
+    rate = track.detection_rate
+    duration = track.n_frames / track.fps
+
+    print()
+    print("=" * 62)
+    print(f"TRACKING REPORT  -  {video_path.name}")
+    print("=" * 62)
+    print(f"  frames                 {track.n_frames} ({duration:.1f}s @ {track.fps:.2f} fps)")
+    print(f"  frames with detection  {int(track.detected.sum())} ({rate * 100:.1f}%)")
+
+    if track.detected.any():
+        seen = track.visibility[track.detected]
+        print()
+        print("  mean landmark visibility per body part (detected frames only):")
+        for part, indices in BODY_PARTS.items():
+            mean_vis = float(seen[:, indices].mean())
+            usable = float((seen[:, indices] >= VISIBILITY_FLOOR).mean())
+            bar = "#" * int(round(mean_vis * 24))
+            print(f"    {part:<10} {mean_vis:5.2f} {bar:<24} "
+                  f"{usable * 100:5.1f}% above {VISIBILITY_FLOOR}")
+
+        if float(seen.mean()) > 0.98:
+            print()
+            print("  NOTE: visibility is saturated at ~1.00 across the board. MediaPipe")
+            print("        reports how sure it is, not whether it is right, and on this")
+            print("        footage it is sure about everything. Treat the per-part")
+            print("        numbers above as uninformative here and judge by eye.")
+
+        if COMPENSATE_CAMERA_ROTATION:
+            swing = float(np.ptp(track.camera_angle))
+            print()
+            print(f"  camera rotation over the clip  {swing:.0f} deg "
+                  f"(compensated before turn detection)")
+            if swing > 45.0:
+                print("        The camera moved a lot. Compensation helps, but a still")
+                print("        camera would make every number here more trustworthy.")
+
+        gaps = _longest_gap(track.detected)
+        print()
+        print(f"  longest stretch without detection  {gaps / track.fps:.1f}s ({gaps} frames)")
+
+    passed = rate >= MIN_DETECTION_RATE
+    print()
+    if passed:
+        print(f"  VERDICT: {rate * 100:.1f}% detection is at or above the "
+              f"{MIN_DETECTION_RATE * 100:.0f}% gate.")
+        print("  Event detection is worth running on this footage. Still check the")
+        print("  overlay by eye: a skeleton can be present and wrong.")
+    else:
+        print(f"  VERDICT: {rate * 100:.1f}% detection is BELOW the "
+              f"{MIN_DETECTION_RATE * 100:.0f}% gate.")
+        print("  If this is well-filmed footage (overhead, calm water, dark suit on a")
+        print("  light floor), stop here and reconsider the model. Do not tune event")
+        print("  thresholds on landmarks this thin.")
+    print("=" * 62)
+    print()
+    return passed
+
+
+def _longest_gap(detected: np.ndarray) -> int:
+    longest = current = 0
+    for value in detected:
+        current = 0 if value else current + 1
+        longest = max(longest, current)
+    return longest
+
+
+# ---------------------------------------------------------------------------
+# Signals
+# ---------------------------------------------------------------------------
+
+def _smooth(signal: np.ndarray, fps: float) -> np.ndarray:
+    window = min(SMOOTH_WINDOW_FRAMES, len(signal))
+    if window % 2 == 0:
+        window -= 1
+    if window <= SMOOTH_POLYORDER:
+        return signal
+    return savgol_filter(signal, window, SMOOTH_POLYORDER)
+
+
+def _angle_deg(a: np.ndarray, vertex: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Angle at `vertex` between the two limb segments, per frame, in degrees."""
+    v1, v2 = a - vertex, b - vertex
+    n1 = np.linalg.norm(v1, axis=1)
+    n2 = np.linalg.norm(v2, axis=1)
+    denom = np.where((n1 * n2) == 0, np.nan, n1 * n2)
+    cosine = np.clip((v1 * v2).sum(axis=1) / denom, -1.0, 1.0)
+    return np.degrees(np.arccos(cosine))
+
+
+def _fill_nan(signal: np.ndarray) -> np.ndarray:
+    bad = np.isnan(signal)
+    if bad.all():
+        return np.zeros_like(signal)
+    if bad.any():
+        index = np.arange(len(signal))
+        signal = signal.copy()
+        signal[bad] = np.interp(index[bad], index[~bad], signal[~bad])
+    return signal
+
+
+def _resolve_axis_flips(axis_unit: np.ndarray) -> tuple[np.ndarray, int]:
+    """Undo 180-degree body-axis flips and report how many there were.
+
+    On a streamlined diver seen from above, MediaPipe intermittently swaps which
+    end is the head, which flips the hip-to-shoulder axis between one frame and
+    the next. A diver cannot rotate 180 degrees in 33 milliseconds; a real turn
+    takes about a second, so it never reverses against the previous frame.
+    Anything that does is the model changing its mind, not the diver moving.
+
+    Left uncorrected, np.unwrap reads every flip as a continuous half rotation,
+    the turn signal sits permanently above its threshold, and the pull signal
+    changes sign with it.
+    """
+    out = axis_unit.copy()
+    flips = 0
+    for index in range(1, len(out)):
+        previous, current = out[index - 1], out[index]
+        if np.isnan(previous).any() or np.isnan(current).any():
+            continue
+        if float(previous @ current) < 0.0:
+            out[index] = -current
+            flips += 1
+    return out, flips
+
+
+@dataclass
+class Signals:
+    knee_angle: np.ndarray        # deg, mean of both knees
+    knee_velocity: np.ndarray     # deg/s, mean of both legs, positive = extending
+    knee_velocity_legs: dict      # deg/s per leg, "left" and "right"
+    wrist_axial: np.ndarray       # torso lengths, hands ahead of hips = positive
+    axis_angle: np.ndarray        # deg, unwrapped body axis heading
+    axis_rotation: np.ndarray     # deg, rotation over TURN_ROTATION_WINDOW_S
+    axis_flips: int               # 180-degree head/feet swaps undone
+    heading_flipped: bool         # whole axis inverted by the swim-direction prior
+    heading_agreement: float      # share of moving frames that agreed with the axis
+
+
+def compute_signals(track: Track) -> Signals:
+    xy, fps = track.xy, track.fps
+
+    mid_hip = (xy[:, L_HIP] + xy[:, R_HIP]) / 2.0
+    mid_shoulder = (xy[:, L_SHOULDER] + xy[:, R_SHOULDER]) / 2.0
+
+    # Knee angle: hip-knee-ankle, averaged over both legs. A DNF kick is
+    # symmetric, so the mean gives one clean peak per kick instead of two.
+    left = _smooth(_fill_nan(_angle_deg(xy[:, L_HIP], xy[:, L_KNEE], xy[:, L_ANKLE])), fps)
+    right = _smooth(_fill_nan(_angle_deg(xy[:, R_HIP], xy[:, R_KNEE], xy[:, R_ANKLE])), fps)
+    knee_angle = (left + right) / 2.0
+    knee_velocity = np.gradient(knee_angle) * fps
+    knee_velocity_legs = {"left": np.gradient(left) * fps,
+                          "right": np.gradient(right) * fps}
+
+    # Body axis: hips to shoulders. Torso length normalises everything else,
+    # so the signals do not change when the camera sits higher or lower.
+    axis_vec = mid_shoulder - mid_hip
+    torso_len = np.linalg.norm(axis_vec, axis=1)
+    safe_len = np.where(torso_len < 1e-6, np.nan, torso_len)
+    axis_unit = axis_vec / safe_len[:, None]
+    # Do this before anything else uses the axis: an unresolved flip inverts the
+    # pull signal as well as inventing turns.
+    axis_unit, axis_flips = _resolve_axis_flips(axis_unit)
+
+    # Continuity keeps the axis CONSISTENT but can keep it consistently wrong:
+    # on straight-overhead footage the model may call the feet the head for the
+    # whole clip. Freedivers swim head-first, so the hips' motion relative to
+    # the pool (camera translation subtracted) decides the global sign.
+    heading_flipped = False
+    heading_agreement = float("nan")
+    step = np.gradient(mid_hip, axis=0) - track.camera_step
+    speed = np.linalg.norm(step, axis=1)
+    floor = HEADING_MIN_SPEED_TORSOS * np.nanmedian(safe_len)
+    moving = (speed > floor) & np.isfinite(axis_unit).all(axis=1) & np.isfinite(step).all(axis=1)
+    if np.isfinite(floor) and moving.sum() >= HEADING_MIN_EVIDENCE_S * fps:
+        along = (step[moving] * axis_unit[moving]).sum(axis=1)
+        heading_agreement = float((along > 0).mean())
+        if np.median(along) < 0.0:
+            axis_unit = -axis_unit
+            heading_flipped = True
+            heading_agreement = 1.0 - heading_agreement
+
+    # Wrist travel along that axis: overhead reach is a large positive value,
+    # hands arriving at the hips is near zero. One full cycle is one pull.
+    mid_wrist = (xy[:, L_WRIST] + xy[:, R_WRIST]) / 2.0
+    wrist_rel = mid_wrist - mid_hip
+    wrist_axial = (wrist_rel * axis_unit).sum(axis=1) / safe_len
+    wrist_axial = _smooth(_fill_nan(wrist_axial), fps)
+
+    # Heading of the body axis, unwrapped so a turn reads as a continuous
+    # rotation instead of a jump from +179 to -179 degrees.
+    raw_angle = np.arctan2(axis_unit[:, 1], axis_unit[:, 0])
+    raw_angle = _fill_nan(raw_angle)
+    axis_angle = np.degrees(np.unwrap(raw_angle))
+    # Take the camera's own rotation back out, otherwise a pan across the pool
+    # reads as the diver spinning and the clip sprouts turns that never happened.
+    axis_angle = axis_angle - track.camera_angle
+    axis_angle = _smooth(axis_angle, fps)
+
+    window = max(1, int(round(TURN_ROTATION_WINDOW_S * fps)))
+    padded = np.pad(axis_angle, (window, window), mode="edge")
+    axis_rotation = padded[2 * window:] - padded[:-2 * window]
+
+    return Signals(knee_angle=knee_angle, knee_velocity=knee_velocity,
+                   knee_velocity_legs=knee_velocity_legs,
+                   wrist_axial=wrist_axial, axis_angle=axis_angle,
+                   axis_rotation=axis_rotation, axis_flips=axis_flips,
+                   heading_flipped=heading_flipped,
+                   heading_agreement=heading_agreement)
+
+
+# ---------------------------------------------------------------------------
+# Events
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Event:
+    frame: int
+    time_s: float
+    kind: str
+    confidence: float
+
+
+def _detection_density(track: Track, frame: int, half_window_s: float = 0.25) -> float:
+    """Share of really-detected frames around an event. Keeps interpolated
+    stretches from silently producing strokes."""
+    half = max(1, int(round(half_window_s * track.fps)))
+    lo, hi = max(0, frame - half), min(track.n_frames, frame + half + 1)
+    return float(track.detected[lo:hi].mean())
+
+
+def _joint_visibility(track: Track, frame: int, kind: str) -> float:
+    joints = SIGNAL_JOINTS[kind]
+    half = max(1, int(round(0.25 * track.fps)))
+    lo, hi = max(0, frame - half), min(track.n_frames, frame + half + 1)
+    return float(track.visibility[lo:hi][:, joints].mean())
+
+
+def _confidence(track: Track, frame: int, kind: str, strength: float) -> float:
+    """Heuristic, not a probability: how strong the peak was, discounted by how
+    well we actually saw the joints that signal depends on."""
+    strength = float(np.clip(strength, 0.0, 1.0))
+    quality = _joint_visibility(track, frame, kind) * _detection_density(track, frame)
+    return round(float(np.clip(0.4 * strength + 0.6 * quality, 0.0, 1.0)), 3)
+
+
+def _merge_peaks(peaks: list[tuple[int, float]],
+                 window_frames: int) -> list[tuple[int, float]]:
+    """Collapse peaks closer together than `window_frames`, keeping the strongest."""
+    merged: list[tuple[int, float]] = []
+    for frame, height in sorted(peaks):
+        if merged and frame - merged[-1][0] <= window_frames:
+            if height > merged[-1][1]:
+                merged[-1] = (frame, height)
+        else:
+            merged.append((frame, height))
+    return merged
+
+
+def detect_events(track: Track, signals: Signals) -> list[Event]:
+    fps = track.fps
+    events: list[Event] = []
+
+    # KICK: peaks on the extension phase of each knee, then merged. A symmetric
+    # DNF kick fires both legs at once and collapses to one event; an
+    # alternating bifin flutter keeps them apart and counts both.
+    per_leg: list[tuple[int, float]] = []
+    for velocity in signals.knee_velocity_legs.values():
+        peaks, props = find_peaks(
+            velocity,
+            height=KICK_MIN_ANGULAR_VELOCITY,
+            prominence=KICK_MIN_PROMINENCE,
+            distance=max(1, int(round(KICK_MIN_INTERVAL_S * fps))),
+        )
+        per_leg.extend(zip(peaks.tolist(), props["peak_heights"].tolist()))
+
+    for peak, height in _merge_peaks(per_leg, int(round(KICK_MERGE_S * fps))):
+        strength = height / (3.0 * KICK_MIN_ANGULAR_VELOCITY)
+        events.append(Event(int(peak), track.time_of(int(peak)), "KICK",
+                            _confidence(track, int(peak), "KICK", strength)))
+
+    # PULL: minima of the wrist-to-hip axial distance (hands arriving at the hips).
+    pull_peaks, pull_props = find_peaks(
+        -signals.wrist_axial,
+        prominence=PULL_MIN_PROMINENCE,
+        distance=max(1, int(round(PULL_MIN_INTERVAL_S * fps))),
+    )
+    lookback = max(1, int(round(PULL_REACH_LOOKBACK_S * fps)))
+    for peak, prominence in zip(pull_peaks, pull_props["prominences"]):
+        lo = max(0, int(peak) - lookback)
+        reach = float(np.nanmax(signals.wrist_axial[lo:int(peak) + 1]))
+        travel = reach - float(signals.wrist_axial[int(peak)])
+        if travel < PULL_MIN_REACH_TRAVEL_TORSOS:
+            continue  # hands were already at the hips; that is posture, not a pull
+        strength = travel / (2.0 * PULL_MIN_REACH_TRAVEL_TORSOS)
+        events.append(Event(int(peak), track.time_of(int(peak)), "PULL",
+                            _confidence(track, int(peak), "PULL", strength)))
+
+    # TURN: the body axis swinging through roughly half a rotation, qualified
+    # (see the config block): the heading must stay reversed, the torso must
+    # still lie flat in view, and swimming must continue. Otherwise it is
+    # wobble (dropped) or the diver surfacing (labelled SURFACE, no lap split).
+    stroke_frames = np.array(sorted(e.frame for e in events), dtype=int)
+    mid_sh = (track.xy[:, L_SHOULDER] + track.xy[:, R_SHOULDER]) / 2.0
+    mid_hp = (track.xy[:, L_HIP] + track.xy[:, R_HIP]) / 2.0
+    torso_len = np.linalg.norm(mid_sh - mid_hp, axis=1)
+    torso_med = float(np.nanmedian(torso_len[track.detected])) if track.detected.any() else float("nan")
+    n = track.n_frames
+
+    turn_peaks, turn_props = find_peaks(
+        np.abs(signals.axis_rotation),
+        height=TURN_MIN_ROTATION_DEG,
+        distance=max(1, int(round(TURN_MIN_INTERVAL_S * fps))),
+    )
+    for peak, height in zip(turn_peaks, turn_props["peak_heights"]):
+        p = int(peak)
+        near, far = int(round(TURN_PERSIST_NEAR_S * fps)), int(round(TURN_PERSIST_FAR_S * fps))
+        b0, b1 = max(0, p - far), max(0, p - near)
+        a0, a1 = min(n, p + near), min(n, p + far)
+        if b1 > b0 and a1 > a0:
+            net = abs(float(np.nanmean(signals.axis_angle[a0:a1]))
+                      - float(np.nanmean(signals.axis_angle[b0:b1])))
+            if net < TURN_PERSIST_MIN_DEG:
+                continue  # the heading came back: wobble, not a turn
+        # too close to a clip edge to confirm persistence: fall through, the
+        # flat-torso and swims-on checks below decide what it was
+        half = max(1, int(round(0.5 * fps)))
+        flat = (np.isfinite(torso_med)
+                and float(np.nanmedian(torso_len[max(0, p - half):min(n, p + half)]))
+                >= TURN_MIN_TORSO_SHARE * torso_med)
+        swims_on = bool(np.any((stroke_frames > p)
+                               & (stroke_frames <= p + int(round(TURN_STROKE_AFTER_S * fps)))))
+        kind = "TURN" if (flat and swims_on) else "SURFACE"
+        strength = height / 180.0
+        events.append(Event(p, track.time_of(p), kind,
+                            _confidence(track, p, "TURN", strength)))
+
+    events.sort(key=lambda e: e.frame)
+    return events
+
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Phase:
+    """A third of an attempt: start, middle or end."""
+    label: str
+    start_s: float
+    end_s: float
+    strokes: list[Event]
+    gaps: np.ndarray
+
+    @property
+    def duration_s(self) -> float:
+        return self.end_s - self.start_s
+
+    @property
+    def stroke_rate(self) -> float:
+        if self.duration_s <= 0:
+            return 0.0
+        return len(self.strokes) * 60.0 / self.duration_s
+
+    @property
+    def glides(self) -> np.ndarray:
+        return self.gaps[self.gaps >= GLIDE_MIN_S] if len(self.gaps) else self.gaps
+
+    @property
+    def glide_total_s(self) -> float:
+        return float(self.glides.sum()) if len(self.glides) else 0.0
+
+    @property
+    def glide_share(self) -> float:
+        return self.glide_total_s / self.duration_s if self.duration_s > 0 else 0.0
+
+    def count(self, kind: str) -> int:
+        return sum(1 for e in self.strokes if e.kind == kind)
+
+
+@dataclass
+class Attempt:
+    """One dive: first stroke to last stroke, with the gaps inside it."""
+    index: int
+    start_s: float
+    end_s: float
+    events: list[Event]
+
+    @property
+    def duration_s(self) -> float:
+        return self.end_s - self.start_s
+
+    @property
+    def strokes(self) -> list[Event]:
+        return [e for e in self.events if e.kind in ("PULL", "KICK")]
+
+    def count(self, kind: str) -> int:
+        return sum(1 for e in self.events if e.kind == kind)
+
+    @property
+    def gaps(self) -> np.ndarray:
+        """Seconds between consecutive strokes."""
+        times = [e.time_s for e in self.strokes]
+        return np.diff(times) if len(times) >= 2 else np.array([])
+
+    @property
+    def glides(self) -> np.ndarray:
+        """The gaps long enough to be a glide rather than stroke rhythm."""
+        gaps = self.gaps
+        return gaps[gaps >= GLIDE_MIN_S] if len(gaps) else gaps
+
+    @property
+    def glide_total_s(self) -> float:
+        return float(self.glides.sum()) if len(self.glides) else 0.0
+
+    @property
+    def glide_share(self) -> float:
+        return self.glide_total_s / self.duration_s if self.duration_s > 0 else 0.0
+
+    @property
+    def stroke_rate(self) -> float:
+        """Strokes per minute."""
+        if self.duration_s <= 0:
+            return 0.0
+        return len(self.strokes) * 60.0 / self.duration_s
+
+    def phases(self) -> list["Phase"]:
+        """Split the attempt into start, middle and end using PHASE_SPLIT.
+
+        Divers commonly wind up over the finish: strokes come closer together
+        and the glides shorten. One number over the whole attempt averages
+        exactly that away.
+        """
+        edges = [self.start_s]
+        for share in PHASE_SPLIT[:-1]:
+            edges.append(edges[-1] + self.duration_s * share)
+        edges.append(self.end_s)
+
+        times = [e.time_s for e in self.strokes]
+        gaps = np.diff(times) if len(times) >= 2 else np.array([])
+
+        out: list[Phase] = []
+        for number, label in enumerate(("start", "middle", "end")):
+            start, end = edges[number], edges[number + 1]
+            last = number == len(PHASE_SPLIT) - 1
+            strokes = [e for e in self.strokes
+                       if start <= e.time_s < end or (last and e.time_s == end)]
+            # A gap belongs to the phase its closing stroke falls in.
+            inside = np.array([g for g, t in zip(gaps, times[1:])
+                               if start <= t <= end]) if len(gaps) else gaps
+            out.append(Phase(label, start, end, strokes, inside))
+        return out
+
+    @property
+    def finish_ratio(self) -> float:
+        """End stroke rate over start stroke rate. Above 1 is a wind-up."""
+        phases = self.phases()
+        first = phases[0].stroke_rate
+        return phases[2].stroke_rate / first if first > 0 else 0.0
+
+    @property
+    def peak_phase(self) -> str:
+        """Which phase carried the highest stroke rate."""
+        phases = self.phases()
+        return max(phases, key=lambda phase: phase.stroke_rate).label
+
+
+def segment_attempts(events: list[Event]) -> list[Attempt]:
+    """Split the clip into attempts on long silences between strokes.
+
+    Boundaries are the first and last stroke, not the push-off and the wall: we
+    cannot see either reliably, so we report what we can actually measure and
+    say so. That makes the duration a slight underestimate of the real dive.
+    """
+    strokes = [e for e in events if e.kind in ("PULL", "KICK")]
+    if not strokes:
+        return []
+
+    groups: list[list[Event]] = [[strokes[0]]]
+    for event in strokes[1:]:
+        if event.time_s - groups[-1][-1].time_s > ATTEMPT_MAX_STROKE_GAP_S:
+            groups.append([event])
+        else:
+            groups[-1].append(event)
+
+    attempts: list[Attempt] = []
+    for group in groups:
+        if len(group) < ATTEMPT_MIN_STROKES:
+            continue
+        start, end = group[0].time_s, group[-1].time_s
+        inside = [e for e in events if start <= e.time_s <= end]
+        attempts.append(Attempt(len(attempts) + 1, start, end, inside))
+    return attempts
+
+
+def build_summary(track: Track, events: list[Event],
+                  attempts: list[Attempt], window_cut: bool = False) -> list[str]:
+    """Human-readable summary block. Also written next to the CSV."""
+    lines: list[str] = []
+    duration = track.n_frames / track.fps
+
+    lines.append(f"clip length         {duration:.1f}s")
+    for kind in ("PULL", "KICK", "TURN", "SURFACE"):
+        found = [e for e in events if e.kind == kind]
+        if kind == "SURFACE" and not found:
+            continue
+        mean_conf = np.mean([e.confidence for e in found]) if found else 0.0
+        lines.append(f"{kind.lower():<19} {len(found):>3}  "
+                     f"(mean confidence {mean_conf:.2f})")
+
+    lines.append("")
+    if not attempts:
+        lines.append(f"attempts: none. An attempt needs at least "
+                     f"{ATTEMPT_MIN_STROKES} strokes with no gap longer than "
+                     f"{ATTEMPT_MAX_STROKE_GAP_S:.0f}s.")
+        return lines
+
+    lines.append(f"attempts: {len(attempts)}")
+    if track.start_frame or window_cut:
+        lines.append("WINDOW: --from/--to is in use, so start, middle and end "
+                     "are the phases of")
+        lines.append("the window, not of the dive. Cut off a finish and the "
+                     "finish ratio goes with it.")
+    lines.append("(measured first stroke to last stroke, so the push-off glide "
+                 "and the glide into the wall are not counted)")
+
+    for attempt in attempts:
+        glides = attempt.glides
+        lines.append("")
+        lines.append(f"  ATTEMPT {attempt.index}   "
+                     f"{attempt.start_s:.1f}s to {attempt.end_s:.1f}s   "
+                     f"duration {attempt.duration_s:.1f}s")
+        lines.append(f"    pulls              {attempt.count('PULL'):>3}")
+        lines.append(f"    kicks              {attempt.count('KICK'):>3}")
+        lines.append(f"    turns              {attempt.count('TURN'):>3}")
+        lines.append(f"    stroke rate        {attempt.stroke_rate:5.1f} per minute")
+        if len(glides):
+            lines.append(f"    glide total        {attempt.glide_total_s:5.1f}s  "
+                         f"({attempt.glide_share * 100:.0f}% of the attempt, "
+                         f"gaps over {GLIDE_MIN_S:.1f}s)")
+            lines.append(f"    glides             {len(glides)} over "
+                         f"{GLIDE_MIN_S:.1f}s, longest {glides.max():.2f}s, "
+                         f"mean {glides.mean():.2f}s")
+        else:
+            lines.append(f"    glide total          0.0s  "
+                         f"(no gap longer than {GLIDE_MIN_S:.1f}s)")
+        if len(attempt.gaps):
+            lines.append(f"    stroke spacing     mean {attempt.gaps.mean():.2f}s  "
+                         f"median {np.median(attempt.gaps):.2f}s")
+
+        turns_in = [e for e in attempt.events if e.kind == "TURN"]
+        if turns_in:
+            bounds = [attempt.start_s] + [t.time_s for t in turns_in] + [attempt.end_s]
+            lines.append(f"    laps (split on {len(turns_in)} turn(s)):")
+            for lap in range(len(bounds) - 1):
+                start, end = bounds[lap], bounds[lap + 1]
+                in_lap = [e for e in attempt.strokes if start <= e.time_s < end]
+                pulls = sum(1 for e in in_lap if e.kind == "PULL")
+                kicks = sum(1 for e in in_lap if e.kind == "KICK")
+                lines.append(f"      lap {lap + 1}: {end - start:5.1f}s  "
+                             f"{pulls:>2} pulls  {kicks:>2} kicks")
+
+        lines.append("")
+        lines.append("    start / middle / end of the attempt:")
+        lines.append("      phase   window        strokes  P   K   rate/min  "
+                     "glide s  glide %")
+        for phase in attempt.phases():
+            window = (f"{phase.start_s - attempt.start_s:4.1f}-"
+                      f"{phase.end_s - attempt.start_s:4.1f}s")
+            lines.append(f"      {phase.label:<7} {window:<13} "
+                         f"{len(phase.strokes):>6}  "
+                         f"{phase.count('PULL'):>2}  {phase.count('KICK'):>3}  "
+                         f"{phase.stroke_rate:8.1f}  "
+                         f"{phase.glide_total_s:7.1f}  "
+                         f"{phase.glide_share * 100:6.0f}%")
+
+        ratio = attempt.finish_ratio
+        if ratio > 0:
+            if ratio >= 1.15:
+                verdict = "finishes faster than it starts"
+            elif ratio <= 0.85:
+                verdict = "finishes slower than it starts"
+            else:
+                verdict = "starts and finishes at the same rate"
+            lines.append(f"      finish ratio {ratio:.2f} (end rate over start "
+                         f"rate): {verdict}")
+            if attempt.peak_phase != "end":
+                lines.append(f"      but the fastest phase was the "
+                             f"{attempt.peak_phase}, so this is not a finish burst")
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Pass 2: overlay rendering
+# ---------------------------------------------------------------------------
+
+def _pose_connections() -> list[tuple[int, int]]:
+    from mediapipe.tasks.python.vision import PoseLandmarksConnections
+    return [(c.start, c.end) for c in PoseLandmarksConnections.POSE_LANDMARKS]
+
+
+def _ui_scale(width: int, height: int) -> float:
+    """Overlay sizes are written for a 1080-tall frame and scaled from there,
+    so the panel stays readable on a 4K clip and does not swamp a phone clip."""
+    return float(np.clip(max(width, height) / 1080.0, 0.55, 3.0))
+
+
+def _visibility_colour(visibility: float) -> tuple[int, int, int]:
+    """Red below the floor, through amber, to green at full confidence."""
+    v = float(np.clip(visibility, 0.0, 1.0))
+    if v < VISIBILITY_FLOOR:
+        return (60, 60, 235)
+    t = (v - VISIBILITY_FLOOR) / (1.0 - VISIBILITY_FLOOR)
+    return (int(60 + 60 * t), int(140 + 100 * t), int(235 - 145 * t))
+
+
+def _draw_skeleton(frame: np.ndarray, points: np.ndarray, visibility: np.ndarray,
+                   connections: list[tuple[int, int]], scale: float) -> None:
+    thickness = max(1, int(round(2 * scale)))
+    radius = max(2, int(round(4 * scale)))
+    for start, end in connections:
+        if min(visibility[start], visibility[end]) < 0.2:
+            continue
+        p1 = tuple(np.round(points[start]).astype(int))
+        p2 = tuple(np.round(points[end]).astype(int))
+        colour = _visibility_colour(min(visibility[start], visibility[end]))
+        cv2.line(frame, p1, p2, colour, thickness, cv2.LINE_AA)
+    for point, vis in zip(points, visibility):
+        if vis < 0.2:
+            continue
+        centre = tuple(np.round(point).astype(int))
+        cv2.circle(frame, centre, radius, _visibility_colour(vis), -1, cv2.LINE_AA)
+
+
+def _draw_panel(frame: np.ndarray, track: Track, index: int, detected: bool,
+                scale: float, attempts: list["Attempt"] | None = None) -> None:
+    now = track.time_of(index)
+    lines = [f"t {now:6.2f}s   frame {index}"]
+    current = next((a for a in (attempts or []) if a.start_s <= now <= a.end_s), None)
+    if current:
+        lines.append(f"ATTEMPT {current.index}  +{now - current.start_s:5.2f}s")
+        lines.append(f"  {current.count('PULL')}P {current.count('KICK')}K "
+                     f"{current.count('TURN')}T of {current.duration_s:.1f}s")
+    if detected:
+        vis = track.visibility[index]
+        lines.append(f"mean vis {vis.mean():.2f}")
+        for part in ("shoulders", "wrists", "hips", "knees", "ankles"):
+            lines.append(f"  {part:<10}{vis[BODY_PARTS[part]].mean():.2f}")
+    else:
+        lines.append("NO DETECTION")
+
+    pad = int(round(10 * scale))
+    line_h = int(round(20 * scale))
+    box_w = int(round(210 * scale))
+    box_h = pad * 2 + line_h * len(lines)
+    origin = int(round(10 * scale))
+    font_scale = 0.45 * scale
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (origin, origin),
+                  (origin + box_w, origin + box_h), (20, 20, 20), -1)
+    cv2.addWeighted(overlay, 0.55, frame, 0.45, 0, frame)
+    for row, text in enumerate(lines):
+        colour = (235, 235, 235)
+        if text == "NO DETECTION":
+            colour = (60, 60, 235)
+        elif text.startswith("ATTEMPT"):
+            colour = (120, 235, 255)
+        baseline = origin + pad + line_h * (row + 1) - int(round(6 * scale))
+        cv2.putText(frame, text, (origin + pad, baseline),
+                    cv2.FONT_HERSHEY_SIMPLEX, font_scale, colour,
+                    max(1, int(round(scale))), cv2.LINE_AA)
+
+
+def _draw_timeline(frame: np.ndarray, track: Track, index: int,
+                   events: list[Event], scale: float,
+                   attempts: list["Attempt"] | None = None) -> None:
+    height, width = frame.shape[:2]
+    bar_h = int(round(TIMELINE_HEIGHT_PX * scale))
+    top = height - bar_h
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (0, top), (width, height), (18, 18, 18), -1)
+    cv2.addWeighted(overlay, 0.75, frame, 0.25, 0, frame)
+
+    margin = int(round(20 * scale))
+    span = max(1, width - 2 * margin)
+    base_y = top + bar_h - int(round(16 * scale))
+    tick = max(3, int(round(6 * scale)))
+    thickness = max(1, int(round(2 * scale)))
+    cv2.line(frame, (margin, base_y), (width - margin, base_y), (90, 90, 90),
+             max(1, int(round(scale))), cv2.LINE_AA)
+
+    for attempt in attempts or []:
+        first = attempt.start_s * track.fps - track.start_frame
+        last = attempt.end_s * track.fps - track.start_frame
+        x0 = margin + int(span * first / max(1, track.n_frames - 1))
+        x1 = margin + int(span * last / max(1, track.n_frames - 1))
+        cv2.rectangle(frame, (x0, base_y - int(round(26 * scale))),
+                      (x1, base_y + int(round(2 * scale))), (70, 60, 40), -1)
+        cv2.putText(frame, str(attempt.index),
+                    (x0 + int(round(2 * scale)), base_y - int(round(29 * scale))),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.35 * scale, (120, 235, 255),
+                    max(1, int(round(scale))), cv2.LINE_AA)
+
+    rows = {"PULL": 0, "KICK": 1, "TURN": 2, "SURFACE": 2}
+    for event in events:
+        x = margin + int(span * event.frame / max(1, track.n_frames - 1))
+        offset = tick + rows[event.kind] * int(round(8 * scale))
+        cv2.line(frame, (x, base_y - offset), (x, base_y - offset + tick),
+                 EVENT_COLOURS[event.kind], thickness, cv2.LINE_AA)
+
+    playhead = margin + int(span * index / max(1, track.n_frames - 1))
+    cv2.line(frame, (playhead, top + tick), (playhead, base_y + tick),
+             (255, 255, 255), max(1, int(round(scale))), cv2.LINE_AA)
+
+    for column, (kind, colour) in enumerate(EVENT_COLOURS.items()):
+        x = margin + column * int(round(70 * scale))
+        cv2.putText(frame, kind, (x, height - int(round(4 * scale))),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.4 * scale, colour,
+                    max(1, int(round(scale))), cv2.LINE_AA)
+
+
+def _draw_event_flash(frame: np.ndarray, track: Track, index: int,
+                      events: list[Event], scale: float) -> None:
+    window = max(1, int(round(EVENT_FLASH_S * track.fps)))
+    active = [e for e in events if 0 <= index - e.frame < window]
+    x = frame.shape[1] - int(round(260 * scale))
+    for row, event in enumerate(active):
+        text = f"{event.kind}  {event.confidence:.2f}"
+        y = int(round((60 + row * 44) * scale))
+        cv2.putText(frame, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 1.0 * scale,
+                    (0, 0, 0), max(3, int(round(5 * scale))), cv2.LINE_AA)
+        cv2.putText(frame, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 1.0 * scale,
+                    EVENT_COLOURS[event.kind], max(1, int(round(2 * scale))),
+                    cv2.LINE_AA)
+
+
+class _VideoEncoder:
+    """Writes frames to mp4 through ffmpeg when it is installed, and falls back
+    to OpenCV's own encoder when it is not. The fallback works; it is just a
+    fatter file with a less portable codec."""
+
+    def __init__(self, path: Path, fps: float, width: int, height: int):
+        self.path = path
+        self.ffmpeg = find_ffmpeg()
+        if self.ffmpeg:
+            self.process = subprocess.Popen(
+                [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                 "-f", "rawvideo", "-pix_fmt", "bgr24",
+                 "-s", f"{width}x{height}", "-r", f"{fps}", "-i", "-",
+                 "-an", "-c:v", "libx264", "-preset", "medium",
+                 "-crf", str(OUTPUT_CRF), "-pix_fmt", "yuv420p", str(path)],
+                stdin=subprocess.PIPE)
+            self.writer = None
+        else:
+            self.process = None
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            self.writer = cv2.VideoWriter(str(path), fourcc, fps, (width, height))
+            if not self.writer.isOpened():
+                sys.exit("Neither ffmpeg nor OpenCV could open an mp4 encoder.")
+
+    def write(self, frame: np.ndarray) -> None:
+        if self.process:
+            self.process.stdin.write(frame.tobytes())
+        else:
+            self.writer.write(frame)
+
+    def close(self) -> None:
+        if self.process:
+            self.process.stdin.close()
+            self.process.wait()
+        else:
+            self.writer.release()
+
+
+def render_overlay(video_path: Path, out_path: Path, track: Track,
+                   events: list[Event],
+                   attempts: list["Attempt"] | None = None) -> None:
+    connections = _pose_connections()
+    scale = _ui_scale(track.width, track.height)
+    cap = cv2.VideoCapture(str(video_path))
+    if track.start_frame:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, track.start_frame)
+    encoder = _VideoEncoder(out_path, track.fps, track.width, track.height)
+
+    print(f"Rendering overlay to {out_path} ...")
+    index = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok or index >= track.n_frames:
+            break
+        if track.detected[index]:
+            _draw_skeleton(frame, track.xy[index], track.visibility[index],
+                           connections, scale)
+        _draw_panel(frame, track, index, bool(track.detected[index]), scale,
+                    attempts)
+        if events:
+            _draw_timeline(frame, track, index, events, scale, attempts)
+            _draw_event_flash(frame, track, index, events, scale)
+        encoder.write(frame)
+        index += 1
+        if index % 100 == 0:
+            print(f"  frame {index}/{track.n_frames} ...", end="\r", flush=True)
+    cap.release()
+    encoder.close()
+    print(" " * 40, end="\r")
+    print(f"  wrote {out_path}")
+
+
+# ---------------------------------------------------------------------------
+# Output files
+# ---------------------------------------------------------------------------
+
+def write_events_csv(path: Path, events: list[Event]) -> None:
+    with path.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["timestamp_s", "event", "confidence"])
+        for event in events:
+            writer.writerow([f"{event.time_s:.3f}", event.kind,
+                             f"{event.confidence:.3f}"])
+    print(f"  wrote {path}")
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def print_data_quality(track: Track, signals: "Signals",
+                       attempts: list[Attempt]) -> None:
+    """Say whether this clip is good enough to read attempt numbers off.
+
+    The step-0 gate asks whether the model sees a diver at all. This asks the
+    next question: is the footage steady and long enough that the numbers mean
+    something. Both are cheaper to answer here than after a coach has acted on
+    a number that was never trustworthy.
+    """
+    problems: list[str] = []
+
+    swing = float(np.ptp(track.camera_angle)) if COMPENSATE_CAMERA_ROTATION else 0.0
+    if swing > QUALITY_MAX_CAMERA_ROTATION:
+        problems.append(
+            f"the camera turned {swing:.0f} deg over the clip. It is compensated "
+            f"for, but every turn and every pull is read off an axis that was "
+            f"moving. Rest the phone on something.")
+
+    flip_share = signals.axis_flips / max(1, track.n_frames)
+    if flip_share > QUALITY_MAX_FLIP_SHARE:
+        problems.append(
+            f"the model swapped head for feet on {flip_share * 100:.1f}% of "
+            f"frames. A streamlined diver from directly above looks much the "
+            f"same either way round. A little angle, or the head clearly in "
+            f"shot, helps it decide.")
+
+    if not attempts:
+        problems.append(
+            "no attempt was found. Either nothing was swum, or the strokes were "
+            "not detected. Watch the overlay before blaming the swimmer.")
+    else:
+        short = [a for a in attempts if a.duration_s < QUALITY_MIN_ATTEMPT_S]
+        if short:
+            numbers = ", ".join(str(a.index) for a in short)
+            problems.append(
+                f"attempt(s) {numbers} run under {QUALITY_MIN_ATTEMPT_S:.0f}s. "
+                f"The start / middle / end split needs a longer swim than that "
+                f"to say anything.")
+
+    print()
+    print("-" * 62)
+    print("DATA QUALITY FOR ATTEMPT NUMBERS")
+    print("-" * 62)
+    if problems:
+        for problem in problems:
+            for row, line in enumerate(textwrap.wrap(problem, width=56)):
+                print(("  - " if row == 0 else "    ") + line)
+        print()
+        print("  The numbers below are still printed. Read them as indicative.")
+    else:
+        print("  Steady camera, consistent tracking, long enough attempts.")
+        print("  Nothing here argues against reading the numbers as they stand.")
+    print("-" * 62)
+
+
+def write_attempts_csv(path: Path, attempts: list[Attempt]) -> None:
+    """One row per attempt. This is the table a coach compares across sessions."""
+    with path.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        header = ["attempt", "start_s", "end_s", "duration_s",
+                  "pulls", "kicks", "turns", "strokes",
+                  "stroke_rate_per_min", "glide_total_s", "glide_share",
+                  "longest_glide_s", "finish_ratio"]
+        for label in ("start", "middle", "end"):
+            header += [f"{label}_strokes", f"{label}_rate_per_min",
+                       f"{label}_glide_s", f"{label}_glide_share"]
+        writer.writerow(header)
+
+        for attempt in attempts:
+            glides = attempt.glides
+            row = [
+                attempt.index,
+                f"{attempt.start_s:.3f}", f"{attempt.end_s:.3f}",
+                f"{attempt.duration_s:.3f}",
+                attempt.count("PULL"), attempt.count("KICK"), attempt.count("TURN"),
+                len(attempt.strokes),
+                f"{attempt.stroke_rate:.2f}",
+                f"{attempt.glide_total_s:.3f}", f"{attempt.glide_share:.4f}",
+                f"{glides.max():.3f}" if len(glides) else "0.000",
+                f"{attempt.finish_ratio:.3f}",
+            ]
+            for phase in attempt.phases():
+                row += [len(phase.strokes), f"{phase.stroke_rate:.2f}",
+                        f"{phase.glide_total_s:.3f}", f"{phase.glide_share:.4f}"]
+            writer.writerow(row)
+    print(f"  wrote {path}")
+
+
+HISTORY_COLUMNS = [
+    "session_date", "session", "discipline", "attempt", "duration_s",
+    "pulls", "kicks", "turns", "strokes", "stroke_rate_per_min",
+    "glide_total_s", "glide_share", "longest_glide_s", "finish_ratio",
+    "start_rate", "middle_rate", "end_rate",
+    "start_glide_share", "middle_glide_share", "end_glide_share",
+    "detection_rate", "camera_rotation_deg",
+]
+
+
+def _safe_label(label: str) -> str:
+    """Turn a coach's label into a filename without inventing a new identity."""
+    kept = [c if (c.isalnum() or c in "-_") else "-" for c in label.strip().lower()]
+    cleaned = "".join(kept).strip("-")
+    while "--" in cleaned:
+        cleaned = cleaned.replace("--", "-")
+    return cleaned or "unnamed"
+
+
+def _history_rows(track: Track, attempts: list[Attempt], session: str,
+                  session_date: str, discipline: str = "unknown") -> list[dict]:
+    rows = []
+    swing = float(np.ptp(track.camera_angle)) if track.n_frames else 0.0
+    for attempt in attempts:
+        glides = attempt.glides
+        phases = {phase.label: phase for phase in attempt.phases()}
+        rows.append({
+            "session_date": session_date,
+            "session": session,
+            "discipline": discipline,
+            "attempt": attempt.index,
+            "duration_s": f"{attempt.duration_s:.3f}",
+            "pulls": attempt.count("PULL"),
+            "kicks": attempt.count("KICK"),
+            "turns": attempt.count("TURN"),
+            "strokes": len(attempt.strokes),
+            "stroke_rate_per_min": f"{attempt.stroke_rate:.2f}",
+            "glide_total_s": f"{attempt.glide_total_s:.3f}",
+            "glide_share": f"{attempt.glide_share:.4f}",
+            "longest_glide_s": f"{glides.max():.3f}" if len(glides) else "0.000",
+            "finish_ratio": f"{attempt.finish_ratio:.3f}",
+            "start_rate": f"{phases['start'].stroke_rate:.2f}",
+            "middle_rate": f"{phases['middle'].stroke_rate:.2f}",
+            "end_rate": f"{phases['end'].stroke_rate:.2f}",
+            "start_glide_share": f"{phases['start'].glide_share:.4f}",
+            "middle_glide_share": f"{phases['middle'].glide_share:.4f}",
+            "end_glide_share": f"{phases['end'].glide_share:.4f}",
+            # Carried along so a trend is never read off badly shot sessions
+            # without that being visible in the same table.
+            "detection_rate": f"{track.detection_rate:.4f}",
+            "camera_rotation_deg": f"{swing:.1f}",
+        })
+    return rows
+
+
+def append_to_history(label: str, track: Track, attempts: list[Attempt],
+                      session: str, session_date: str,
+                      discipline: str = "unknown") -> Path:
+    """Add this session's attempts to one athlete's history.
+
+    Re-running the same session replaces its rows rather than duplicating them,
+    so re-analysing after a config change is safe.
+    """
+    ATHLETES_DIR.mkdir(parents=True, exist_ok=True)
+    path = ATHLETES_DIR / f"{_safe_label(label)}.csv"
+
+    existing: list[dict] = []
+    if path.exists():
+        with path.open(newline="") as handle:
+            existing = [row for row in csv.DictReader(handle)
+                        if row.get("session") != session]
+
+    rows = existing + _history_rows(track, attempts, session, session_date,
+                                    discipline)
+    rows.sort(key=lambda row: (row["session_date"], row["session"],
+                               int(row["attempt"])))
+
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=HISTORY_COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    sessions = len({row["session"] for row in rows})
+    try:
+        shown = path.relative_to(Path.cwd())
+    except ValueError:
+        shown = path
+    print(f"  wrote {shown} ({len(rows)} attempts across {sessions} session(s))")
+    return path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Pose analysis for pool freediving videos.")
+    parser.add_argument("video", type=Path, help="input mp4 (lives in videos/)")
+    parser.add_argument("--overlay-only", action="store_true",
+                        help="step 0: skeleton and tracking report, no events")
+    parser.add_argument("--out-dir", type=Path, default=Path("output"),
+                        help="where results are written (default: output/)")
+    parser.add_argument("--name", default=None,
+                        help="output basename (default: the input filename stem)")
+    parser.add_argument("--from", dest="from_s", type=float, default=None,
+                        metavar="SECONDS",
+                        help="only analyse from this point in the video")
+    parser.add_argument("--to", dest="to_s", type=float, default=None,
+                        metavar="SECONDS",
+                        help="only analyse up to this point (use with --from "
+                             "for the count test)")
+    parser.add_argument("--athlete", default=None, metavar="LABEL",
+                        help="append this session's attempts to "
+                             "athletes/<label>.csv, to track one person over "
+                             "time. Use a label you can map to a person "
+                             "yourself, not their full name")
+    parser.add_argument("--discipline", default="unknown",
+                        choices=["dnf", "dyn-bi", "dyn", "unknown"],
+                        help="dnf (no fins), dyn-bi (bifins), dyn (monofin). "
+                             "Baselines are meaningless across disciplines, so "
+                             "set it when you know it")
+    parser.add_argument("--date", default=None, metavar="YYYY-MM-DD",
+                        help="session date for the athlete history "
+                             "(default: the video file's own date)")
+    parser.add_argument("--no-video", action="store_true",
+                        help="skip rendering the overlay: numbers only, "
+                             "about twice as fast")
+    args = parser.parse_args()
+
+    if not args.video.exists():
+        sys.exit(f"No such video: {args.video}")
+    if args.from_s is not None and args.to_s is not None \
+            and args.to_s <= args.from_s:
+        sys.exit(f"--to ({args.to_s}) must come after --from ({args.from_s})")
+    if args.overlay_only and args.no_video:
+        sys.exit("--overlay-only and --no-video together would produce nothing.")
+
+    if not find_ffmpeg() and not args.no_video:
+        print("WARNING: ffmpeg is not installed. Falling back to OpenCV's own mp4")
+        print("         encoder (mp4v): larger files, less portable than h264.")
+        print("         Install it with:  brew install ffmpeg")
+        print()
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    stem = args.name or args.video.stem
+
+    track = extract_track(args.video, args.from_s, args.to_s)
+    if track.n_frames == 0:
+        sys.exit("The requested window holds no frames.")
+    passed = print_tracking_report(track, args.video)
+
+    events: list[Event] = []
+    attempts: list[Attempt] = []
+    if args.overlay_only:
+        print("Overlay-only mode: skipping event detection.")
+    elif not passed:
+        print("Detection rate is below the step-0 gate, so event detection is")
+        print("skipped. Re-run with --overlay-only to inspect the skeleton, or fix")
+        print("the footage. Events on landmarks this thin would be noise.")
+    else:
+        signals = compute_signals(track)
+        if signals.axis_flips:
+            share = signals.axis_flips / max(1, track.n_frames)
+            print(f"Body axis flipped head-for-feet on {signals.axis_flips} frames "
+                  f"({share * 100:.1f}%), corrected.")
+            if share > 0.05:
+                print("  That is a lot. The model is unsure which end of the diver is")
+                print("  which, so treat the turn count with particular suspicion.")
+        if signals.heading_flipped:
+            print("Body axis pointed feet-first against the swim direction; the whole")
+            print(f"  axis was inverted (swim-direction prior, "
+                  f"{signals.heading_agreement * 100:.0f}% of moving frames agree).")
+        elif np.isfinite(signals.heading_agreement) and signals.heading_agreement < 0.8:
+            print(f"Heads-up: only {signals.heading_agreement * 100:.0f}% of moving frames"
+                  " agree with the head direction. The axis, and with it the pull")
+            print("  count, is less certain than usual on this clip.")
+        events = detect_events(track, signals)
+        write_events_csv(args.out_dir / f"{stem}-events.csv", events)
+
+        attempts = segment_attempts(events)
+        print_data_quality(track, signals, attempts)
+        write_attempts_csv(args.out_dir / f"{stem}-attempts.csv", attempts)
+        if args.athlete:
+            session_date = args.date or datetime.fromtimestamp(
+                args.video.stat().st_mtime).strftime("%Y-%m-%d")
+            if not args.date:
+                print(f"  session date {session_date}, taken from the video "
+                      f"file. Override with --date.")
+            append_to_history(args.athlete, track, attempts, stem, session_date,
+                              args.discipline)
+
+        summary = build_summary(track, events, attempts,
+                                window_cut=args.to_s is not None)
+        print()
+        print("-" * 62)
+        print(f"SUMMARY  -  {args.video.name}")
+        print("-" * 62)
+        for line in summary:
+            print("  " + line)
+        print("-" * 62)
+        print()
+        summary_path = args.out_dir / f"{stem}-summary.txt"
+        summary_path.write_text("\n".join(summary) + "\n")
+        print(f"  wrote {summary_path}")
+
+    if args.no_video:
+        print()
+        print("Skipped the overlay (--no-video). The numbers above have not been")
+        print("checked against the footage by anyone, including you.")
+    else:
+        render_overlay(args.video, args.out_dir / f"{stem}-overlay.mp4", track,
+                       events, attempts)
+        print()
+        print("Done. Watch the overlay before believing any number in the CSV.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,23 @@
+# Videos of real people are personal data and NEVER belong in git.
+# Working footage lives locally in videos/ and output/ and stays there.
+videos/
+output/
+*.mp4
+*.mov
+*.avi
+*.MP4
+*.MOV
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+.env
+.DS_Store
+
+# Pose model bundle (about 30MB, downloaded on first run, not our code).
+models/
+
+# One file per person over many sessions is personal data. Never in git.
+athletes/

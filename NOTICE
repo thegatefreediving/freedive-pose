@@ -1,0 +1,60 @@
+freedive-pose
+Copyright 2026 The Gate Freediving
+
+This product includes software developed at The Gate Freediving, Dahab, Egypt.
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+--------------------------------------------------------------------------------
+Third-party components
+--------------------------------------------------------------------------------
+
+This project depends on the following, which are installed from PyPI at setup
+time and are not redistributed in this repository. Versions are pinned in
+requirements.txt.
+
+MediaPipe (mediapipe)
+    Copyright The MediaPipe Authors, Google LLC
+    Apache License, Version 2.0
+    https://github.com/google-ai-edge/mediapipe
+
+OpenCV (opencv-python)
+    Copyright OpenCV team and contributors
+    Apache License, Version 2.0
+    https://github.com/opencv/opencv-python
+
+SciPy (scipy)
+    Copyright (c) 2001-2002 Enthought, Inc., 2003 SciPy Developers
+    BSD 3-Clause License
+    https://github.com/scipy/scipy
+
+NumPy (numpy)
+    Copyright (c) 2005-2026 NumPy Developers
+    BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0
+    https://github.com/numpy/numpy
+
+--------------------------------------------------------------------------------
+Model
+--------------------------------------------------------------------------------
+
+MediaPipe BlazePose GHUM 3D (pose_landmarker_heavy.task)
+    Copyright Google LLC
+    Apache License, Version 2.0, per its model card
+    Downloaded at first run from Google's storage. Not redistributed here.
+    Model card:
+      https://storage.googleapis.com/mediapipe-assets/Model%20Card%20BlazePose%20GHUM%203D.pdf
+
+    Cited by the model card as:
+      Bazarevsky et al., "BlazePose: On-device Real-time Body Pose tracking",
+      CVPR Workshop on Computer Vision for Augmented and Virtual Reality, 2020.
+      "GHUM & GHUML: Generative 3D Human Shape and Articulated Pose Models",
+      CVPR 2020, pages 6184-6193.
+
+--------------------------------------------------------------------------------
+External tools
+--------------------------------------------------------------------------------
+
+ffmpeg
+    An optional system requirement, invoked as a separate program and neither
+    bundled nor linked. Install it yourself; its licence depends on the build
+    you install. https://ffmpeg.org
