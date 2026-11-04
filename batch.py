@@ -42,9 +42,10 @@ VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".m4v", ".mkv"}
 BASELINE_COLUMNS = [
     "source", "discipline", "attempt", "duration_s",
     "pulls", "kicks", "turns", "strokes",
-    "pulls_per_min", "kicks_per_min", "stroke_rate_per_min",
-    "glide_total_s", "glide_share", "longest_glide_s", "finish_ratio",
-    "start_rate", "middle_rate", "end_rate",
+    "pulls_per_min", "kicks_per_min", "kick_interval_median_s",
+    "glide_total_s", "glide_share", "longest_glide_s",
+    "pull_finish_ratio", "kick_finish_ratio",
+    "start_kicks_per_min", "middle_kicks_per_min", "end_kicks_per_min",
     "detection_rate", "camera_rotation_deg", "axis_flip_share", "usable",
 ]
 
@@ -60,10 +61,10 @@ BASELINE_METRICS = [
     ("duration_s", "attempt length (s)"),
     ("pulls_per_min", "pulls per minute"),
     ("kicks_per_min", "kicks per minute"),
-    ("stroke_rate_per_min", "strokes per minute"),
+    ("kick_interval_median_s", "seconds between kicks"),
     ("glide_share", "glide share"),
     ("longest_glide_s", "longest glide (s)"),
-    ("finish_ratio", "finish ratio"),
+    ("kick_finish_ratio", "kick finish ratio"),
 ]
 
 
@@ -106,7 +107,8 @@ def analyse_one(video: Path, discipline: str,
 
     signals = analyse.compute_signals(track)
     events = analyse.detect_events(track, signals)
-    attempts = analyse.segment_attempts(events)
+    attempts = analyse.segment_attempts(events, discipline)
+    analyse.verify_shares(attempts)
 
     if overlays:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -118,6 +120,7 @@ def analyse_one(video: Path, discipline: str,
     rows: list[dict] = []
     for attempt in attempts:
         glides = attempt.glides
+        kick_intervals = attempt.intervals("KICK")
         phases = {p.label: p for p in attempt.phases()}
         minutes = attempt.duration_s / 60.0 if attempt.duration_s > 0 else 0.0
         usable = (track.detection_rate >= USABLE_MIN_DETECTION
@@ -135,14 +138,18 @@ def analyse_one(video: Path, discipline: str,
             "strokes": len(attempt.strokes),
             "pulls_per_min": f"{attempt.count('PULL') / minutes:.2f}" if minutes else "",
             "kicks_per_min": f"{attempt.count('KICK') / minutes:.2f}" if minutes else "",
-            "stroke_rate_per_min": f"{attempt.stroke_rate:.2f}",
-            "glide_total_s": f"{attempt.glide_total_s:.3f}",
-            "glide_share": f"{attempt.glide_share:.4f}",
-            "longest_glide_s": f"{glides.max():.3f}" if len(glides) else "0.000",
-            "finish_ratio": f"{attempt.finish_ratio:.3f}",
-            "start_rate": f"{phases['start'].stroke_rate:.2f}",
-            "middle_rate": f"{phases['middle'].stroke_rate:.2f}",
-            "end_rate": f"{phases['end'].stroke_rate:.2f}",
+            "kick_interval_median_s": (f"{np.median(kick_intervals):.3f}"
+                                       if len(kick_intervals) else ""),
+            "glide_total_s": (f"{attempt.glide_total_s:.3f}"
+                              if attempt.shows_glide else ""),
+            "glide_share": (f"{attempt.glide_share:.4f}"
+                            if attempt.shows_glide else ""),
+            "longest_glide_s": (f"{glides.max():.3f}"
+                                if attempt.shows_glide and len(glides) else ""),
+            "pull_finish_ratio": analyse._ratio_cell(attempt.finish_ratio("PULL")),
+            "kick_finish_ratio": analyse._ratio_cell(attempt.finish_ratio("KICK")),
+            **{f"{label}_kicks_per_min": f"{phases[label].per_minute('KICK'):.2f}"
+               for label in ("start", "middle", "end")},
             "detection_rate": f"{track.detection_rate:.4f}",
             "camera_rotation_deg": f"{swing:.1f}",
             "axis_flip_share": f"{flip_share:.4f}",
@@ -268,7 +275,9 @@ def main() -> None:
                         help="where the combined table lives "
                              "(default: output/baseline.csv)")
     parser.add_argument("--discipline", default="unknown",
-                        choices=["dnf", "dyn-bi", "dyn", "unknown"],
+                        choices=list(analyse.DISCIPLINES)
+                                + list(analyse.DISCIPLINE_ALIASES),
+                        metavar="{dnf,bifins,monofin,unknown}",
                         help="discipline for this batch. Baselines do not "
                              "carry across disciplines")
     parser.add_argument("--overlays", action="store_true",
@@ -279,6 +288,9 @@ def main() -> None:
     parser.add_argument("--redo", action="store_true",
                         help="reanalyse videos already in the baseline")
     args = parser.parse_args()
+
+    args.discipline = analyse.DISCIPLINE_ALIASES.get(args.discipline,
+                                                     args.discipline)
 
     if not args.target.exists():
         sys.exit(f"No such path: {args.target}")

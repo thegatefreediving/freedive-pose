@@ -11,6 +11,7 @@ fi
 
 shopt -s nullglob
 new_count=0
+reports=()
 for video in videos/*.mp4 videos/*.MP4 videos/*.mov videos/*.MOV; do
   name=$(basename "${video%.*}")
   # any earlier output counts as done, also overlay-only runs that stayed
@@ -20,6 +21,7 @@ for video in videos/*.mp4 videos/*.MP4 videos/*.mov videos/*.MOV; do
   fi
   echo "=== Analysing: $name ==="
   .venv/bin/python analyse.py "$video" || echo "!! $name failed; see the message above."
+  reports+=("output/${name}-report.html")
   new_count=$((new_count + 1))
 done
 
@@ -27,7 +29,12 @@ if [ "$new_count" -eq 0 ]; then
   echo "Nothing new to analyse. Put a video in videos/ and run me again."
 else
   echo
-  echo "Done: $new_count video(s) analysed. Opening the results folder."
+  echo "Done: $new_count video(s) analysed."
+  # The report is what a coach actually reads, so open that rather than a
+  # folder full of CSVs (decided 18-9). The folder follows for the rest.
+  for report in "${reports[@]}"; do
+    [ -f "$report" ] && open "$report" 2>/dev/null || true
+  done
   open output/ 2>/dev/null || true
 fi
 read -r -p "Press enter to close."

@@ -29,6 +29,11 @@ detector gets quietly worse while looking better on the clip in front of you.
 .venv/bin/python regression.py --fresh   # re-extract first
 ```
 
+The counts must not move when you change what happens *after* counting. The
+0.1 release reworked glide, the per-minute figures and the whole report, and
+the regression came out with identical pulls and kicks on every window. If
+yours does not, you changed detection without meaning to.
+
 Pass `--fresh` after changing anything inside `extract_track`. The cache stores
 extraction output, so changes to candidate selection or teleport rejection are
 invisible to a cached run and you will be testing the old behaviour.
@@ -48,6 +53,16 @@ tool said. Do not attach the video.
 
 Count after the push-off has settled. The splash hides kicks from you and adds
 them for the detector, which makes that stretch useless for comparison.
+
+## A figure in the video cannot carry a footnote
+
+The overlay and the HTML report show the same numbers as `attempts.csv`,
+because they read the same objects rather than recalculating. Keep it that way.
+If you add a figure, add it in one place and let all three read it.
+
+Every figure shown to a person carries its trust label: tested, indication or
+not tested. A video gets screenshotted and shared, and the caption does not
+travel with it, so the label belongs inside the frame.
 
 ## Watch the overlay before you believe a number
 

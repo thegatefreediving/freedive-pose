@@ -14,15 +14,50 @@ It is a measuring instrument, not a coach. It counts; you interpret.
 Per attempt, where an attempt is one dive rather than one video file:
 
 - pulls, kicks and turns, each with a timestamp
-- glide: total time, share of the attempt, longest single glide
-- stroke rate, and the same figures split over the start, middle and end of the
-  attempt, so a finish burst is visible rather than averaged away
+- pulls per minute and kicks per minute, always separately. They are different
+  movements and adding them up produces a figure no coach can use
+- the kick rhythm: median seconds between kicks, with its spread
+- glide, in disciplines that glide: total time, share of the attempt, longest
+  single glide. See "What a gap between strokes means" below
+- the same counts split over the start, middle and end of the attempt, so a
+  finish burst is visible rather than averaged away
 - laps, when turns were detected
 
-Output is an annotated video with the skeleton and a timeline bar, a CSV of
-events, a CSV of attempts, and a readable summary. There is also a batch mode for
-building a baseline across many videos, and an optional per athlete history so
-one person can be followed over sessions.
+Output per session:
+
+| file | what it is |
+| --- | --- |
+| `<name>-report.html` | **one page a coach reads.** Self-contained, no internet needed. Timeline, the counts, start / middle / end, and the data quality verdict. Every figure carries one line of explanation and a trust label |
+| `<name>-overlay.mp4` | the video with the skeleton, a timeline bar and a coach panel: time, lap, pulls, kicks and a glide timer, a card at each turn, a summary after the attempt |
+| `<name>-attempts.csv` | one row per attempt |
+| `<name>-events.csv` | one row per event |
+| `<name>-summary.txt` | the readable version of the same thing |
+
+There is also a batch mode for building a baseline across many videos, and an
+optional per athlete history so one person can be followed over sessions.
+
+## What a gap between strokes means
+
+The seconds between two strokes mean two different things depending on the
+discipline, so the tool reports it two different ways and will not guess.
+
+| `--discipline` | what a gap is | what you get |
+| --- | --- | --- |
+| `dnf` | a real glide: pull, kick, then travel | glide total, glide share, longest glide |
+| `bifins` | the kick rhythm of a continuous flutter | kick rhythm, **no glide figure** |
+| `monofin` | the kick rhythm of a continuous undulation | kick rhythm, **no glide figure** |
+| `unknown` (default) | we cannot tell | kick rhythm only |
+
+This is not hair-splitting. On a real session the tool reported 74% glide while
+the diver kicked the whole length: every gap over 0.8 s counted as glide, and at
+a relaxed flutter the gaps between kicks are simply that long. The figure was
+not slightly wrong, it was measuring something else.
+
+Monofin follows bifins because a monofin dynamic is a continuous undulation of
+the same shape; its only real glides are the push-off and the turn, and both
+fall outside an attempt, which runs from the first stroke to the last. Nobody
+has counted a monofin window yet, so that follows from the shape of the
+discipline rather than from data.
 
 ## How well it counts
 
@@ -72,30 +107,45 @@ Tested on macOS with Python 3.14. Linux and Windows are not tested; the
 dependencies are cross-platform but nobody has run it there, so treat it as
 unknown rather than supported.
 
-Without a terminal, on macOS: double-click `install.command` once, then drop
-videos into `videos/` and double-click `analyse.command`.
+You need about 1 GB of space and ten minutes. No terminal knowledge.
 
-From a terminal:
+1. **Check you have Python 3.** Open Terminal, type `python3 --version` and
+   press enter. If it answers with a version number you are fine. If it offers
+   to install developer tools, let it, or install Python from python.org.
+2. **Put the folder somewhere you will find it again.** Not in iCloud Drive:
+   the model file is large and syncing it wastes a morning.
+3. **Double-click `install.command`.** macOS refuses the first time, because
+   the file came from the internet. Right-click it, choose Open, then Open
+   again in the dialogue.
+4. **Install ffmpeg** if step 3 said it was missing. Not required, but without
+   it the videos come out larger and in a codec some players dislike. Install
+   Homebrew from brew.sh, then `brew install ffmpeg`.
+5. **Put a video in `videos/` and double-click `analyse.command`.** The first
+   run downloads the pose model, about 30 MB, so give it a minute of internet.
+   After that the tool never needs the network again.
+
+The report opens by itself when it finishes. Everything else lands in `output/`.
+
+From a terminal, if you prefer:
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-ffmpeg is a system requirement for good h264 output. Without it the tool still
-runs and still writes an mp4 using OpenCV's own encoder, which produces larger
-files in a less portable codec, and it says so on every run.
+### Why the versions are pinned, and why you should not bump them
 
-```bash
-brew install ffmpeg
-```
+- **MediaPipe 1.0.1 crashes on macOS on Apple silicon.** The pose graph aborts
+  on startup, in every running mode and with the CPU delegate forced. 0.10.35
+  is the newest version that runs here.
+- **The Python 3.14 wheels ship the Tasks API only.** The old
+  `mediapipe.solutions.pose` interface, and with it `model_complexity`, is not
+  in them. The "heavy" model bundle is the same network `model_complexity=2`
+  used to select.
 
-The pose model, about 30MB, downloads itself on the first run into `models/`,
-which is gitignored.
-
-Read the top of `requirements.txt` before changing any pin. MediaPipe 1.0.1
-crashes on macOS arm64 inside the pose graph, and the Python 3.14 wheels ship the
-Tasks API only, so the old `solutions.pose` interface is not available.
+Both were found by hitting them. If you upgrade and it stops working, that is
+why. Say which macOS and which chip you tested on, and rerun `regression.py
+--fresh` before trusting any number afterwards.
 
 ## Use
 
@@ -111,14 +161,19 @@ Tasks API only, so the old `solutions.pose` interface is not available.
 | --- | --- |
 | `--from S` / `--to S` | analyse only that window, in seconds. Timestamps stay in source-video time |
 | `--no-video` | numbers only, no overlay rendered, about twice as fast |
-| `--discipline` | `dnf`, `dyn-bi` or `dyn`. Figures do not carry across disciplines |
+| `--discipline` | `dnf`, `bifins` or `monofin`. Decides whether a gap is reported as glide or as rhythm, and figures do not carry across disciplines |
+| `--debug-overlay` | draw the step-0 panel (tracking confidence per body part) instead of the coach panel. Use it when checking a new camera setup |
 | `--athlete LABEL` | append this session to `athletes/LABEL.csv` to follow one person over time |
 | `--name LABEL` | output basename. Use a dive label, not a swimmer's name |
 
-Start with `--overlay-only` on any new camera setup. It prints the share of
-frames in which a diver was found and refuses to detect events below 70%, and it
-writes the overlay so you can see what the skeleton actually sat on. A skeleton
-can be present and confidently wrong, so watch it before believing a number.
+Start with `--overlay-only --debug-overlay` on any new camera setup. It prints
+the share of frames in which a diver was found, refuses to detect events below
+70%, and writes the overlay with the tracking panel so you can see what the
+skeleton actually sat on. A skeleton can be present and confidently wrong, so
+watch it before believing a number.
+
+Set `--discipline`. Without it the tool withholds the glide figures rather than
+guess which kind of gap it is looking at.
 
 ## Filming
 

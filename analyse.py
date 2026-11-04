@@ -32,6 +32,8 @@ import cv2
 import numpy as np
 from scipy.signal import find_peaks, savgol_filter
 
+import report
+
 # ---------------------------------------------------------------------------
 # CONFIG - these are the knobs we expect to change once we have real pool
 # footage. Everything below this block should stay untouched during tuning.
@@ -157,6 +159,36 @@ ATTEMPT_MAX_STROKE_GAP_S = 8.0    # silence longer than this ends the attempt
 ATTEMPT_MIN_STROKES = 4           # fewer strokes than this is not an attempt
 GLIDE_MIN_S = 0.8                 # a gap between strokes counts as glide above this
 
+# -- Disciplines -----------------------------------------------------------
+# What a gap between strokes means depends on the discipline, so the report
+# only ever shows the figure it can defend.
+#
+#   dnf      Stroke and glide: pull, kick, then a real glide. Glide share is
+#            the number a coach wants.
+#   bifins   Continuous flutter. A gap is the kick rhythm, not a glide. The
+#            session of 18-10 read 74% glide while the diver kicked throughout,
+#            which is the bug this distinction exists to prevent.
+#   monofin  Continuous undulation, same shape as bifins. The real glides are
+#            the push-off and the turns, and both fall outside an attempt,
+#            which runs from the first stroke to the last.
+#   unknown  We do not know which of the two it is, so no glide figure at all.
+#
+# The kick rhythm is a plain measurement rather than an interpretation, so it
+# is shown for every discipline.
+DISCIPLINES = ("dnf", "bifins", "monofin", "unknown")
+GLIDE_DISCIPLINES = ("dnf",)
+# Spellings used before 4-11-2026, still accepted so older commands and
+# existing athlete histories keep working.
+DISCIPLINE_ALIASES = {"dyn-bi": "bifins", "dyn": "monofin"}
+
+# A phase cannot be more than fully occupied. If a share ever exceeds this, a
+# calculation is wrong and the run stops instead of printing it.
+SHARE_EPSILON = 1e-6
+
+# A finish ratio divides by the start phase, so a start phase with one or two
+# strokes of that kind produces a ratio that is noise wearing a decimal point.
+FINISH_RATIO_MIN_STROKES = 3
+
 # How an attempt is split for the start / middle / end comparison. A finish
 # burst in a one-minute dive lasts ten to fifteen seconds, so an even third
 # dilutes it with the steady swimming before it. Use (1/3, 1/3, 1/3) to go back
@@ -172,6 +204,8 @@ ATHLETES_DIR = Path(__file__).parent / "athletes"
 
 # -- Overlay ---------------------------------------------------------------
 EVENT_FLASH_S = 0.45              # how long an event name stays on screen
+COACH_LAP_CARD_S = 3.0            # a finished lap stays up this long after a turn
+COACH_SUMMARY_CARD_S = 6.0        # the attempt summary after the last stroke
 TIMELINE_HEIGHT_PX = 54
 OUTPUT_CRF = 20                   # ffmpeg quality, lower is better
 
@@ -848,39 +882,50 @@ def detect_events(track: Track, signals: Signals) -> list[Event]:
 # Summary
 # ---------------------------------------------------------------------------
 
+def _glide_intervals(times: list[float]) -> list[tuple[float, float]]:
+    """The gaps between consecutive strokes that are long enough to be a glide.
+
+    Returned as intervals rather than lengths, because a gap can straddle the
+    boundary between two phases and only the part inside a phase belongs to it.
+    """
+    return [(a, b) for a, b in zip(times, times[1:]) if b - a >= GLIDE_MIN_S]
+
+
+def _overlap(interval: tuple[float, float], start: float, end: float) -> float:
+    a, b = interval
+    return max(0.0, min(b, end) - max(a, start))
+
+
 @dataclass
 class Phase:
-    """A third of an attempt: start, middle or end."""
+    """One window of an attempt: start, middle or end."""
     label: str
     start_s: float
     end_s: float
     strokes: list[Event]
-    gaps: np.ndarray
+    glide_total_s: float   # already clipped to this window
+    glide_count: int
+    shows_glide: bool
 
     @property
     def duration_s(self) -> float:
         return self.end_s - self.start_s
 
-    @property
-    def stroke_rate(self) -> float:
+    def count(self, kind: str) -> int:
+        return sum(1 for e in self.strokes if e.kind == kind)
+
+    def per_minute(self, kind: str) -> float:
+        """Pulls or kicks per minute. Never the two added together: 11 pulls
+        and 71 kicks reading as one rate is a number no coach can use."""
         if self.duration_s <= 0:
             return 0.0
-        return len(self.strokes) * 60.0 / self.duration_s
-
-    @property
-    def glides(self) -> np.ndarray:
-        return self.gaps[self.gaps >= GLIDE_MIN_S] if len(self.gaps) else self.gaps
-
-    @property
-    def glide_total_s(self) -> float:
-        return float(self.glides.sum()) if len(self.glides) else 0.0
+        return self.count(kind) * 60.0 / self.duration_s
 
     @property
     def glide_share(self) -> float:
-        return self.glide_total_s / self.duration_s if self.duration_s > 0 else 0.0
-
-    def count(self, kind: str) -> int:
-        return sum(1 for e in self.strokes if e.kind == kind)
+        if self.duration_s <= 0:
+            return 0.0
+        return self.glide_total_s / self.duration_s
 
 
 @dataclass
@@ -890,6 +935,7 @@ class Attempt:
     start_s: float
     end_s: float
     events: list[Event]
+    discipline: str = "unknown"
 
     @property
     def duration_s(self) -> float:
@@ -902,17 +948,36 @@ class Attempt:
     def count(self, kind: str) -> int:
         return sum(1 for e in self.events if e.kind == kind)
 
+    def per_minute(self, kind: str) -> float:
+        if self.duration_s <= 0:
+            return 0.0
+        return self.count(kind) * 60.0 / self.duration_s
+
+    @property
+    def shows_glide(self) -> bool:
+        """Whether a glide figure means anything in this discipline."""
+        return self.discipline in GLIDE_DISCIPLINES
+
     @property
     def gaps(self) -> np.ndarray:
         """Seconds between consecutive strokes."""
         times = [e.time_s for e in self.strokes]
         return np.diff(times) if len(times) >= 2 else np.array([])
 
+    def intervals(self, kind: str) -> np.ndarray:
+        """Seconds between consecutive strokes of one kind. For a continuous
+        discipline this is the rhythm, which is what a gap actually measures
+        there."""
+        times = [e.time_s for e in self.events if e.kind == kind]
+        return np.diff(times) if len(times) >= 2 else np.array([])
+
+    @property
+    def glide_intervals(self) -> list[tuple[float, float]]:
+        return _glide_intervals([e.time_s for e in self.strokes])
+
     @property
     def glides(self) -> np.ndarray:
-        """The gaps long enough to be a glide rather than stroke rhythm."""
-        gaps = self.gaps
-        return gaps[gaps >= GLIDE_MIN_S] if len(gaps) else gaps
+        return np.array([b - a for a, b in self.glide_intervals])
 
     @property
     def glide_total_s(self) -> float:
@@ -922,55 +987,85 @@ class Attempt:
     def glide_share(self) -> float:
         return self.glide_total_s / self.duration_s if self.duration_s > 0 else 0.0
 
-    @property
-    def stroke_rate(self) -> float:
-        """Strokes per minute."""
-        if self.duration_s <= 0:
-            return 0.0
-        return len(self.strokes) * 60.0 / self.duration_s
-
     def phases(self) -> list["Phase"]:
         """Split the attempt into start, middle and end using PHASE_SPLIT.
 
         Divers commonly wind up over the finish: strokes come closer together
         and the glides shorten. One number over the whole attempt averages
         exactly that away.
+
+        A glide that straddles a boundary is split across the two phases by
+        overlap. Counting the whole gap in the phase its closing stroke fell
+        in is what produced a 109% glide share on the session of 18-10: the
+        phase was credited with seconds that lay outside it.
         """
         edges = [self.start_s]
         for share in PHASE_SPLIT[:-1]:
             edges.append(edges[-1] + self.duration_s * share)
         edges.append(self.end_s)
 
-        times = [e.time_s for e in self.strokes]
-        gaps = np.diff(times) if len(times) >= 2 else np.array([])
-
+        glides = self.glide_intervals
         out: list[Phase] = []
         for number, label in enumerate(("start", "middle", "end")):
             start, end = edges[number], edges[number + 1]
             last = number == len(PHASE_SPLIT) - 1
             strokes = [e for e in self.strokes
                        if start <= e.time_s < end or (last and e.time_s == end)]
-            # A gap belongs to the phase its closing stroke falls in.
-            inside = np.array([g for g, t in zip(gaps, times[1:])
-                               if start <= t <= end]) if len(gaps) else gaps
-            out.append(Phase(label, start, end, strokes, inside))
+            inside = [_overlap(g, start, end) for g in glides]
+            out.append(Phase(label, start, end, strokes,
+                             glide_total_s=float(sum(inside)),
+                             glide_count=sum(1 for v in inside if v > 0),
+                             shows_glide=self.shows_glide))
         return out
 
-    @property
-    def finish_ratio(self) -> float:
-        """End stroke rate over start stroke rate. Above 1 is a wind-up."""
+    def finish_ratio(self, kind: str) -> float | None:
+        """End rate over start rate for one stroke kind. Above 1.15 reads as a
+        wind-up, below 0.85 as a fade.
+
+        None when the start phase holds too few of that kind for the
+        denominator to mean anything, which is the common case for pulls in a
+        fin discipline.
+        """
         phases = self.phases()
-        first = phases[0].stroke_rate
-        return phases[2].stroke_rate / first if first > 0 else 0.0
+        if phases[0].count(kind) < FINISH_RATIO_MIN_STROKES:
+            return None
+        first = phases[0].per_minute(kind)
+        return phases[2].per_minute(kind) / first if first > 0 else None
+
+    def peak_phase(self, kind: str) -> str:
+        """Which phase carried the highest rate of this stroke kind."""
+        phases = self.phases()
+        return max(phases, key=lambda phase: phase.per_minute(kind)).label
 
     @property
-    def peak_phase(self) -> str:
-        """Which phase carried the highest stroke rate."""
-        phases = self.phases()
-        return max(phases, key=lambda phase: phase.stroke_rate).label
+    def main_stroke(self) -> str:
+        """The stroke kind this discipline is actually about."""
+        if self.discipline == "dnf":
+            return "PULL" if self.count("PULL") >= self.count("KICK") else "KICK"
+        return "KICK"
 
 
-def segment_attempts(events: list[Event]) -> list[Attempt]:
+def verify_shares(attempts: list[Attempt]) -> None:
+    """A share of a window can never exceed the window.
+
+    If one does, a calculation is wrong, and a wrong number that reaches a
+    report gets shared and screenshotted. So the run stops here rather than
+    printing it.
+    """
+    for attempt in attempts:
+        if attempt.glide_share > 1.0 + SHARE_EPSILON:
+            sys.exit(f"Attempt {attempt.index}: glide share "
+                     f"{attempt.glide_share * 100:.1f}% exceeds 100%. "
+                     f"That is a bug, not a dive.")
+        for phase in attempt.phases():
+            if phase.glide_share > 1.0 + SHARE_EPSILON:
+                sys.exit(f"Attempt {attempt.index}, {phase.label} phase: glide "
+                         f"share {phase.glide_share * 100:.1f}% exceeds 100%. "
+                         f"That is a bug, not a dive.")
+
+
+def segment_attempts(events: list[Event],
+                     discipline: str = "unknown") -> list[Attempt]:
     """Split the clip into attempts on long silences between strokes.
 
     Boundaries are the first and last stroke, not the push-off and the wall: we
@@ -994,7 +1089,8 @@ def segment_attempts(events: list[Event]) -> list[Attempt]:
             continue
         start, end = group[0].time_s, group[-1].time_s
         inside = [e for e in events if start <= e.time_s <= end]
-        attempts.append(Attempt(len(attempts) + 1, start, end, inside))
+        attempts.append(Attempt(len(attempts) + 1, start, end, inside,
+                                discipline=discipline))
     return attempts
 
 
@@ -1035,23 +1131,40 @@ def build_summary(track: Track, events: list[Event],
         lines.append(f"  ATTEMPT {attempt.index}   "
                      f"{attempt.start_s:.1f}s to {attempt.end_s:.1f}s   "
                      f"duration {attempt.duration_s:.1f}s")
-        lines.append(f"    pulls              {attempt.count('PULL'):>3}")
-        lines.append(f"    kicks              {attempt.count('KICK'):>3}")
+        lines.append(f"    discipline         {attempt.discipline}")
+        lines.append(f"    pulls              {attempt.count('PULL'):>3}  "
+                     f"({attempt.per_minute('PULL'):.1f} per minute)")
+        lines.append(f"    kicks              {attempt.count('KICK'):>3}  "
+                     f"({attempt.per_minute('KICK'):.1f} per minute)")
         lines.append(f"    turns              {attempt.count('TURN'):>3}")
-        lines.append(f"    stroke rate        {attempt.stroke_rate:5.1f} per minute")
-        if len(glides):
-            lines.append(f"    glide total        {attempt.glide_total_s:5.1f}s  "
-                         f"({attempt.glide_share * 100:.0f}% of the attempt, "
-                         f"gaps over {GLIDE_MIN_S:.1f}s)")
-            lines.append(f"    glides             {len(glides)} over "
-                         f"{GLIDE_MIN_S:.1f}s, longest {glides.max():.2f}s, "
-                         f"mean {glides.mean():.2f}s")
+
+        # The kick rhythm is a plain measurement, so it is shown whatever the
+        # discipline. The glide figure is an interpretation and is not.
+        kick_intervals = attempt.intervals("KICK")
+        if len(kick_intervals):
+            lines.append(f"    kick rhythm        "
+                         f"{np.median(kick_intervals):.2f}s between kicks "
+                         f"(median), spread "
+                         f"{np.percentile(kick_intervals, 25):.2f}-"
+                         f"{np.percentile(kick_intervals, 75):.2f}s")
+
+        if attempt.shows_glide:
+            if len(glides):
+                lines.append(f"    glide total        {attempt.glide_total_s:5.1f}s  "
+                             f"({attempt.glide_share * 100:.0f}% of the attempt, "
+                             f"gaps over {GLIDE_MIN_S:.1f}s)")
+                lines.append(f"    glides             {len(glides)} over "
+                             f"{GLIDE_MIN_S:.1f}s, longest {glides.max():.2f}s, "
+                             f"mean {glides.mean():.2f}s")
+            else:
+                lines.append(f"    glide total          0.0s  "
+                             f"(no gap longer than {GLIDE_MIN_S:.1f}s)")
         else:
-            lines.append(f"    glide total          0.0s  "
-                         f"(no gap longer than {GLIDE_MIN_S:.1f}s)")
-        if len(attempt.gaps):
-            lines.append(f"    stroke spacing     mean {attempt.gaps.mean():.2f}s  "
-                         f"median {np.median(attempt.gaps):.2f}s")
+            lines.append(f"    glide              not reported for "
+                         f"{attempt.discipline}: a gap between kicks is the "
+                         f"rhythm,")
+            lines.append(f"                       not a glide. See the kick "
+                         f"rhythm above.")
 
         turns_in = [e for e in attempt.events if e.kind == "TURN"]
         if turns_in:
@@ -1067,31 +1180,44 @@ def build_summary(track: Track, events: list[Event],
 
         lines.append("")
         lines.append("    start / middle / end of the attempt:")
-        lines.append("      phase   window        strokes  P   K   rate/min  "
-                     "glide s  glide %")
+        if attempt.shows_glide:
+            lines.append("      phase   window         P  P/min    K  K/min  "
+                         "glide s  glide %")
+        else:
+            lines.append("      phase   window         P  P/min    K  K/min")
         for phase in attempt.phases():
             window = (f"{phase.start_s - attempt.start_s:4.1f}-"
                       f"{phase.end_s - attempt.start_s:4.1f}s")
-            lines.append(f"      {phase.label:<7} {window:<13} "
-                         f"{len(phase.strokes):>6}  "
-                         f"{phase.count('PULL'):>2}  {phase.count('KICK'):>3}  "
-                         f"{phase.stroke_rate:8.1f}  "
-                         f"{phase.glide_total_s:7.1f}  "
-                         f"{phase.glide_share * 100:6.0f}%")
+            row = (f"      {phase.label:<7} {window:<13} "
+                   f"{phase.count('PULL'):>2} {phase.per_minute('PULL'):6.1f}  "
+                   f"{phase.count('KICK'):>3} {phase.per_minute('KICK'):6.1f}")
+            if attempt.shows_glide:
+                row += (f"  {phase.glide_total_s:7.1f}  "
+                        f"{phase.glide_share * 100:6.0f}%")
+            lines.append(row)
 
-        ratio = attempt.finish_ratio
-        if ratio > 0:
+        # Only the stroke the discipline is about. A bifin diver's pulls are
+        # the push-off and the turns, so a "pulls finish ratio" of 0.00 is
+        # arithmetically true and says nothing a coach can use. Both ratios
+        # stay in attempts.csv for anyone who wants them.
+        for kind in (attempt.main_stroke,):
+            ratio = attempt.finish_ratio(kind)
+            label = kind.lower() + "s"
+            if ratio is None:
+                lines.append(f"      {label} finish ratio: too few in the start "
+                             f"phase to divide by")
+                continue
             if ratio >= 1.15:
                 verdict = "finishes faster than it starts"
             elif ratio <= 0.85:
                 verdict = "finishes slower than it starts"
             else:
                 verdict = "starts and finishes at the same rate"
-            lines.append(f"      finish ratio {ratio:.2f} (end rate over start "
-                         f"rate): {verdict}")
-            if attempt.peak_phase != "end":
-                lines.append(f"      but the fastest phase was the "
-                             f"{attempt.peak_phase}, so this is not a finish burst")
+            lines.append(f"      {label} finish ratio {ratio:.2f}: {verdict}")
+            peak = attempt.peak_phase(kind)
+            if peak != "end":
+                lines.append(f"        but the fastest phase for {label} was the "
+                             f"{peak}, so this is not a finish burst")
     return lines
 
 
@@ -1137,8 +1263,12 @@ def _draw_skeleton(frame: np.ndarray, points: np.ndarray, visibility: np.ndarray
         cv2.circle(frame, centre, radius, _visibility_colour(vis), -1, cv2.LINE_AA)
 
 
-def _draw_panel(frame: np.ndarray, track: Track, index: int, detected: bool,
-                scale: float, attempts: list["Attempt"] | None = None) -> None:
+def _draw_debug_panel(frame: np.ndarray, track: Track, index: int,
+                      detected: bool, scale: float,
+                      attempts: list["Attempt"] | None = None) -> None:
+    """The step-0 panel: what the model saw, not what the diver did. Behind
+    --debug-overlay, because a student reading "mean vis 0.97" learns nothing
+    and a coach checking new footage needs exactly this."""
     now = track.time_of(index)
     lines = [f"t {now:6.2f}s   frame {index}"]
     current = next((a for a in (attempts or []) if a.start_s <= now <= a.end_s), None)
@@ -1174,6 +1304,178 @@ def _draw_panel(frame: np.ndarray, track: Track, index: int, detected: bool,
         cv2.putText(frame, text, (origin + pad, baseline),
                     cv2.FONT_HERSHEY_SIMPLEX, font_scale, colour,
                     max(1, int(round(scale))), cv2.LINE_AA)
+
+
+@dataclass
+class _CoachState:
+    """What the coach panel shows at one instant.
+
+    Every figure here is read off the same Attempt objects that write
+    attempts.csv and the HTML report. The overlay never computes its own
+    version of a number that also appears elsewhere.
+    """
+    attempt: "Attempt | None"
+    lap: int
+    pulls: int
+    kicks: int
+    elapsed_s: float
+    glide_s: float | None            # None where the discipline has no glide
+    lap_card: tuple | None           # the lap just finished, after a turn
+    summary_for: "Attempt | None"    # the attempt that just ended
+
+
+def _coach_state(attempts: list["Attempt"], now: float) -> _CoachState:
+    current = next((a for a in attempts if a.start_s <= now <= a.end_s), None)
+
+    if current is None:
+        # Just after the last stroke, hold the summary of the attempt that ended.
+        ended = next((a for a in attempts
+                      if 0 <= now - a.end_s <= COACH_SUMMARY_CARD_S), None)
+        return _CoachState(None, 0, 0, 0, 0.0, None, None, ended)
+
+    turns = [e for e in current.events if e.kind == "TURN" and e.time_s <= now]
+    done = [e for e in current.strokes if e.time_s <= now]
+    pulls = sum(1 for e in done if e.kind == "PULL")
+    kicks = sum(1 for e in done if e.kind == "KICK")
+
+    glide_s = None
+    if current.shows_glide and done:
+        since = now - done[-1].time_s
+        if since >= GLIDE_MIN_S:
+            glide_s = since
+
+    lap_card = None
+    if turns and 0 <= now - turns[-1].time_s <= COACH_LAP_CARD_S:
+        turn = turns[-1]
+        lap_start = (turns[-2].time_s if len(turns) >= 2 else current.start_s)
+        in_lap = [e for e in current.strokes
+                  if lap_start <= e.time_s < turn.time_s]
+        lap_card = (len(turns),
+                    turn.time_s - lap_start,
+                    sum(1 for e in in_lap if e.kind == "PULL"),
+                    sum(1 for e in in_lap if e.kind == "KICK"))
+
+    return _CoachState(current, len(turns) + 1, pulls, kicks,
+                       now - current.start_s, glide_s, lap_card, None)
+
+
+def _draw_card(frame: np.ndarray, lines: list[tuple[str, str]], scale: float,
+               origin: tuple[int, int], title: str | None = None) -> None:
+    """A translucent card of value plus small-print label.
+
+    Sized for a phone held in the hand: the value is the size of a headline,
+    the label and its trust word sit under it in small print.
+    """
+    pad = int(round(14 * scale))
+    value_h = int(round(30 * scale))
+    label_h = int(round(15 * scale))
+    title_h = int(round(26 * scale)) if title else 0
+    box_w = int(round(300 * scale))
+    box_h = pad * 2 + title_h + len(lines) * (value_h + label_h)
+
+    x, y = origin
+    x = max(0, min(x, frame.shape[1] - box_w))
+    y = max(0, min(y, frame.shape[0] - box_h))
+
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (x, y), (x + box_w, y + box_h), (22, 22, 22), -1)
+    cv2.addWeighted(overlay, 0.68, frame, 0.32, 0, frame)
+
+    cursor = y + pad
+    if title:
+        cursor += int(round(19 * scale))
+        cv2.putText(frame, title, (x + pad, cursor),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.62 * scale, (120, 235, 255),
+                    max(1, int(round(1.6 * scale))), cv2.LINE_AA)
+        cursor += title_h - int(round(19 * scale))
+
+    for value, label in lines:
+        cursor += int(round(22 * scale))
+        cv2.putText(frame, value, (x + pad, cursor),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.78 * scale, (240, 240, 240),
+                    max(1, int(round(1.8 * scale))), cv2.LINE_AA)
+        cursor += value_h - int(round(22 * scale)) + int(round(11 * scale))
+        cv2.putText(frame, label, (x + pad, cursor),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38 * scale, (170, 170, 170),
+                    max(1, int(round(scale))), cv2.LINE_AA)
+        cursor += label_h - int(round(11 * scale))
+
+
+def _draw_coach_panel(frame: np.ndarray, track: Track, index: int,
+                      scale: float, attempts: list["Attempt"]) -> None:
+    """What the diver did, in the video itself.
+
+    People watch a video long before they open a spreadsheet, so the figures a
+    coach would read out loud belong here. Every one of them carries its trust
+    label in small print, because a number burned into a video gets shared and
+    cannot pick up a footnote later.
+    """
+    state = _coach_state(attempts, track.time_of(index))
+    margin = int(round(14 * scale))
+
+    if state.summary_for is not None:
+        _draw_attempt_summary(frame, state.summary_for, scale)
+        return
+
+    if state.attempt is None:
+        return
+
+    trust = report.stroke_trust(state.attempt.discipline)
+    rows = [
+        (f"{state.elapsed_s:5.1f}s", "time into the attempt  ."
+                                     "  first stroke to now"),
+        (f"lap {state.lap}", "laps  .  turn detection not tested"),
+        (f"{state.pulls} pulls", f"pulls so far  .  {trust}"),
+        (f"{state.kicks} kicks", f"kicks so far  .  {trust}"),
+    ]
+    if state.glide_s is not None:
+        rows.append((f"{state.glide_s:4.1f}s glide",
+                     "since the last stroke  .  indication"))
+    _draw_card(frame, rows, scale, (margin, margin))
+
+    if state.lap_card is not None:
+        number, seconds, pulls, kicks = state.lap_card
+        _draw_card(frame,
+                   [(f"{seconds:.1f}s", "time for that lap  .  indication"),
+                    (f"{pulls} pulls   {kicks} kicks", f"over the lap  .  {trust}")],
+                   scale,
+                   (frame.shape[1] - int(round(300 * scale)) - margin, margin),
+                   title=f"Lap {number} done")
+
+
+def _draw_attempt_summary(frame: np.ndarray, attempt: "Attempt",
+                          scale: float) -> None:
+    """The card that stays up for a few seconds after the last stroke."""
+    trust = report.stroke_trust(attempt.discipline)
+    phases = attempt.phases()
+    rows = [
+        (f"{attempt.duration_s:.1f}s", "first stroke to last  .  indication"),
+        (f"{attempt.count('PULL')} pulls   {attempt.count('KICK')} kicks",
+         f"over the attempt  .  {trust}"),
+        (f"{attempt.count('TURN') + 1} laps", "turn detection not tested"),
+    ]
+    if attempt.shows_glide:
+        glides = attempt.glides
+        rows.append((f"{attempt.glide_share * 100:.0f}% glide",
+                     "of the attempt  .  indication"))
+        if len(glides):
+            rows.append((f"{glides.max():.1f}s longest glide",
+                         "single longest gap  .  indication"))
+    else:
+        intervals = attempt.intervals("KICK")
+        if len(intervals):
+            rows.append((f"{np.median(intervals):.2f}s between kicks",
+                         "median kick rhythm  .  indication"))
+    rows.append((
+        f"{phases[0].per_minute('KICK'):.0f} / "
+        f"{phases[1].per_minute('KICK'):.0f} / "
+        f"{phases[2].per_minute('KICK'):.0f}",
+        "kicks per minute, start / middle / end  .  indication"))
+
+    width = int(round(300 * scale))
+    _draw_card(frame, rows, scale,
+               ((frame.shape[1] - width) // 2, int(round(40 * scale))),
+               title=f"Attempt {attempt.index}")
 
 
 def _draw_timeline(frame: np.ndarray, track: Track, index: int,
@@ -1279,7 +1581,8 @@ class _VideoEncoder:
 
 def render_overlay(video_path: Path, out_path: Path, track: Track,
                    events: list[Event],
-                   attempts: list["Attempt"] | None = None) -> None:
+                   attempts: list["Attempt"] | None = None,
+                   debug: bool = False) -> None:
     connections = _pose_connections()
     scale = _ui_scale(track.width, track.height)
     cap = cv2.VideoCapture(str(video_path))
@@ -1296,11 +1599,17 @@ def render_overlay(video_path: Path, out_path: Path, track: Track,
         if track.detected[index]:
             _draw_skeleton(frame, track.xy[index], track.visibility[index],
                            connections, scale)
-        _draw_panel(frame, track, index, bool(track.detected[index]), scale,
-                    attempts)
+        if debug or not attempts:
+            # No attempt means nothing a coach could read, so fall back to the
+            # step-0 panel rather than drawing an empty card.
+            _draw_debug_panel(frame, track, index, bool(track.detected[index]),
+                              scale, attempts)
+        else:
+            _draw_coach_panel(frame, track, index, scale, attempts)
         if events:
             _draw_timeline(frame, track, index, events, scale, attempts)
-            _draw_event_flash(frame, track, index, events, scale)
+            if debug:
+                _draw_event_flash(frame, track, index, events, scale)
         encoder.write(frame)
         index += 1
         if index % 100 == 0:
@@ -1329,14 +1638,17 @@ def write_events_csv(path: Path, events: list[Event]) -> None:
 # Entry point
 # ---------------------------------------------------------------------------
 
-def print_data_quality(track: Track, signals: "Signals",
-                       attempts: list[Attempt]) -> None:
-    """Say whether this clip is good enough to read attempt numbers off.
+def data_quality_problems(track: Track, signals: "Signals",
+                          attempts: list[Attempt]) -> list[str]:
+    """What is wrong with this footage, in words a coach can act on.
 
     The step-0 gate asks whether the model sees a diver at all. This asks the
     next question: is the footage steady and long enough that the numbers mean
     something. Both are cheaper to answer here than after a coach has acted on
     a number that was never trustworthy.
+
+    Returned rather than printed, so the terminal and the HTML report show the
+    same verdict instead of each deciding for itself.
     """
     problems: list[str] = []
 
@@ -1368,6 +1680,10 @@ def print_data_quality(track: Track, signals: "Signals",
                 f"The start / middle / end split needs a longer swim than that "
                 f"to say anything.")
 
+    return problems
+
+
+def print_data_quality(problems: list[str]) -> None:
     print()
     print("-" * 62)
     print("DATA QUALITY FOR ATTEMPT NUMBERS")
@@ -1384,44 +1700,67 @@ def print_data_quality(track: Track, signals: "Signals",
     print("-" * 62)
 
 
+def _ratio_cell(ratio: float | None) -> str:
+    """Empty rather than zero: a missing ratio must not average as one."""
+    return "" if ratio is None else f"{ratio:.3f}"
+
+
 def write_attempts_csv(path: Path, attempts: list[Attempt]) -> None:
     """One row per attempt. This is the table a coach compares across sessions."""
     with path.open("w", newline="") as handle:
         writer = csv.writer(handle)
-        header = ["attempt", "start_s", "end_s", "duration_s",
-                  "pulls", "kicks", "turns", "strokes",
-                  "stroke_rate_per_min", "glide_total_s", "glide_share",
-                  "longest_glide_s", "finish_ratio"]
+        header = ["attempt", "discipline", "start_s", "end_s", "duration_s",
+                  "pulls", "kicks", "turns",
+                  "pulls_per_min", "kicks_per_min",
+                  "kick_interval_median_s",
+                  "glide_total_s", "glide_share", "longest_glide_s",
+                  "pull_finish_ratio", "kick_finish_ratio"]
         for label in ("start", "middle", "end"):
-            header += [f"{label}_strokes", f"{label}_rate_per_min",
+            header += [f"{label}_pulls", f"{label}_pulls_per_min",
+                       f"{label}_kicks", f"{label}_kicks_per_min",
                        f"{label}_glide_s", f"{label}_glide_share"]
         writer.writerow(header)
 
         for attempt in attempts:
             glides = attempt.glides
+            kick_intervals = attempt.intervals("KICK")
+            # Glide columns stay empty where a glide figure means nothing, so
+            # a spreadsheet cannot average a number the tool refused to show.
+            glide_cells = ([f"{attempt.glide_total_s:.3f}",
+                            f"{attempt.glide_share:.4f}",
+                            f"{glides.max():.3f}" if len(glides) else "0.000"]
+                           if attempt.shows_glide else ["", "", ""])
             row = [
-                attempt.index,
+                attempt.index, attempt.discipline,
                 f"{attempt.start_s:.3f}", f"{attempt.end_s:.3f}",
                 f"{attempt.duration_s:.3f}",
-                attempt.count("PULL"), attempt.count("KICK"), attempt.count("TURN"),
-                len(attempt.strokes),
-                f"{attempt.stroke_rate:.2f}",
-                f"{attempt.glide_total_s:.3f}", f"{attempt.glide_share:.4f}",
-                f"{glides.max():.3f}" if len(glides) else "0.000",
-                f"{attempt.finish_ratio:.3f}",
+                attempt.count("PULL"), attempt.count("KICK"),
+                attempt.count("TURN"),
+                f"{attempt.per_minute('PULL'):.2f}",
+                f"{attempt.per_minute('KICK'):.2f}",
+                f"{np.median(kick_intervals):.3f}" if len(kick_intervals) else "",
+                *glide_cells,
+                _ratio_cell(attempt.finish_ratio("PULL")),
+                _ratio_cell(attempt.finish_ratio("KICK")),
             ]
             for phase in attempt.phases():
-                row += [len(phase.strokes), f"{phase.stroke_rate:.2f}",
-                        f"{phase.glide_total_s:.3f}", f"{phase.glide_share:.4f}"]
+                row += [phase.count("PULL"), f"{phase.per_minute('PULL'):.2f}",
+                        phase.count("KICK"), f"{phase.per_minute('KICK'):.2f}"]
+                row += ([f"{phase.glide_total_s:.3f}",
+                         f"{phase.glide_share:.4f}"]
+                        if attempt.shows_glide else ["", ""])
             writer.writerow(row)
     print(f"  wrote {path}")
 
 
 HISTORY_COLUMNS = [
     "session_date", "session", "discipline", "attempt", "duration_s",
-    "pulls", "kicks", "turns", "strokes", "stroke_rate_per_min",
-    "glide_total_s", "glide_share", "longest_glide_s", "finish_ratio",
-    "start_rate", "middle_rate", "end_rate",
+    "pulls", "kicks", "turns",
+    "pulls_per_min", "kicks_per_min", "kick_interval_median_s",
+    "glide_total_s", "glide_share", "longest_glide_s",
+    "pull_finish_ratio", "kick_finish_ratio",
+    "start_kicks_per_min", "middle_kicks_per_min", "end_kicks_per_min",
+    "start_pulls_per_min", "middle_pulls_per_min", "end_pulls_per_min",
     "start_glide_share", "middle_glide_share", "end_glide_share",
     "detection_rate", "camera_rotation_deg",
 ]
@@ -1442,6 +1781,7 @@ def _history_rows(track: Track, attempts: list[Attempt], session: str,
     swing = float(np.ptp(track.camera_angle)) if track.n_frames else 0.0
     for attempt in attempts:
         glides = attempt.glides
+        kick_intervals = attempt.intervals("KICK")
         phases = {phase.label: phase for phase in attempt.phases()}
         rows.append({
             "session_date": session_date,
@@ -1452,18 +1792,25 @@ def _history_rows(track: Track, attempts: list[Attempt], session: str,
             "pulls": attempt.count("PULL"),
             "kicks": attempt.count("KICK"),
             "turns": attempt.count("TURN"),
-            "strokes": len(attempt.strokes),
-            "stroke_rate_per_min": f"{attempt.stroke_rate:.2f}",
-            "glide_total_s": f"{attempt.glide_total_s:.3f}",
-            "glide_share": f"{attempt.glide_share:.4f}",
-            "longest_glide_s": f"{glides.max():.3f}" if len(glides) else "0.000",
-            "finish_ratio": f"{attempt.finish_ratio:.3f}",
-            "start_rate": f"{phases['start'].stroke_rate:.2f}",
-            "middle_rate": f"{phases['middle'].stroke_rate:.2f}",
-            "end_rate": f"{phases['end'].stroke_rate:.2f}",
-            "start_glide_share": f"{phases['start'].glide_share:.4f}",
-            "middle_glide_share": f"{phases['middle'].glide_share:.4f}",
-            "end_glide_share": f"{phases['end'].glide_share:.4f}",
+            "pulls_per_min": f"{attempt.per_minute('PULL'):.2f}",
+            "kicks_per_min": f"{attempt.per_minute('KICK'):.2f}",
+            "kick_interval_median_s": (f"{np.median(kick_intervals):.3f}"
+                                       if len(kick_intervals) else ""),
+            "glide_total_s": (f"{attempt.glide_total_s:.3f}"
+                              if attempt.shows_glide else ""),
+            "glide_share": (f"{attempt.glide_share:.4f}"
+                            if attempt.shows_glide else ""),
+            "longest_glide_s": (f"{glides.max():.3f}"
+                                if attempt.shows_glide and len(glides) else ""),
+            "pull_finish_ratio": _ratio_cell(attempt.finish_ratio("PULL")),
+            "kick_finish_ratio": _ratio_cell(attempt.finish_ratio("KICK")),
+            **{f"{label}_kicks_per_min": f"{phases[label].per_minute('KICK'):.2f}"
+               for label in ("start", "middle", "end")},
+            **{f"{label}_pulls_per_min": f"{phases[label].per_minute('PULL'):.2f}"
+               for label in ("start", "middle", "end")},
+            **{f"{label}_glide_share": (f"{phases[label].glide_share:.4f}"
+                                        if attempt.shows_glide else "")
+               for label in ("start", "middle", "end")},
             # Carried along so a trend is never read off badly shot sessions
             # without that being visible in the same table.
             "detection_rate": f"{track.detection_rate:.4f}",
@@ -1531,17 +1878,26 @@ def main() -> None:
                              "time. Use a label you can map to a person "
                              "yourself, not their full name")
     parser.add_argument("--discipline", default="unknown",
-                        choices=["dnf", "dyn-bi", "dyn", "unknown"],
-                        help="dnf (no fins), dyn-bi (bifins), dyn (monofin). "
-                             "Baselines are meaningless across disciplines, so "
-                             "set it when you know it")
+                        choices=list(DISCIPLINES) + list(DISCIPLINE_ALIASES),
+                        metavar="{dnf,bifins,monofin,unknown}",
+                        help="dnf (no fins), bifins, monofin. It decides "
+                             "whether a gap between strokes is reported as "
+                             "glide or as kick rhythm, and baselines do not "
+                             "carry across disciplines, so set it when you "
+                             "know it")
     parser.add_argument("--date", default=None, metavar="YYYY-MM-DD",
                         help="session date for the athlete history "
                              "(default: the video file's own date)")
+    parser.add_argument("--debug-overlay", action="store_true",
+                        help="draw the step-0 panel (tracking confidence per "
+                             "body part) instead of the coach panel. Use it "
+                             "when checking a new camera setup")
     parser.add_argument("--no-video", action="store_true",
                         help="skip rendering the overlay: numbers only, "
                              "about twice as fast")
     args = parser.parse_args()
+
+    args.discipline = DISCIPLINE_ALIASES.get(args.discipline, args.discipline)
 
     if not args.video.exists():
         sys.exit(f"No such video: {args.video}")
@@ -1593,8 +1949,14 @@ def main() -> None:
         events = detect_events(track, signals)
         write_events_csv(args.out_dir / f"{stem}-events.csv", events)
 
-        attempts = segment_attempts(events)
-        print_data_quality(track, signals, attempts)
+        attempts = segment_attempts(events, args.discipline)
+        verify_shares(attempts)
+        problems = data_quality_problems(track, signals, attempts)
+        if args.discipline == "unknown" and attempts:
+            print("No --discipline given, so no glide figure is reported: a gap")
+            print("  between strokes is a glide in DNF and the kick rhythm in a fin")
+            print("  discipline, and the tool cannot tell them apart by itself.")
+        print_data_quality(problems)
         write_attempts_csv(args.out_dir / f"{stem}-attempts.csv", attempts)
         if args.athlete:
             session_date = args.date or datetime.fromtimestamp(
@@ -1619,13 +1981,19 @@ def main() -> None:
         summary_path.write_text("\n".join(summary) + "\n")
         print(f"  wrote {summary_path}")
 
+        report_path = report.write_report(
+            args.out_dir / f"{stem}-report.html",
+            session=stem, video_name=args.video.name, track=track,
+            attempts=attempts, problems=problems,
+            discipline=args.discipline, session_date=args.date)
+
     if args.no_video:
         print()
         print("Skipped the overlay (--no-video). The numbers above have not been")
         print("checked against the footage by anyone, including you.")
     else:
         render_overlay(args.video, args.out_dir / f"{stem}-overlay.mp4", track,
-                       events, attempts)
+                       events, attempts, debug=args.debug_overlay)
         print()
         print("Done. Watch the overlay before believing any number in the CSV.")
 

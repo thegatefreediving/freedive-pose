@@ -2,24 +2,24 @@
 """Regression harness: rerun the counted windows and compare against the human.
 
 Every config or detection change gets judged by this, not by eyeball. The set
-lives in output/counttest/regression-set.json. It is gitignored, because it
-names real videos of real people, and it never belongs in a public repository.
-One entry per counted window:
+lives in output/counttest/regression-set.json (gitignored: it names real videos
+and real people), one entry per counted window:
 
     [{"label": "...", "video": "videos/x.MOV", "from": 24.0, "to": 48.0,
       "pulls": 1, "kicks": [20, 21]}]
 
-`kicks`/`pulls` take a number or a [low, high] range, because a human count can
-honestly be "20 or 21". The bar is the README's: at most 1 off per window. An
-entry may carry {"tolerance": N, "reason": "..."} to widen its own bar. The
-reason is mandatory and is printed on every run, so a widened bar can never
-hide quietly.
+`kicks`/`pulls` take a number or a [low, high] range (a human count can honestly
+be "20 or 21"). The bar is the README's: at most 1 off per window. An entry may
+carry {"tolerance": N, "reason": "..."} to widen its own bar; the reason is
+mandatory and printed, so a widened bar can never hide quietly. Sets written
+before 27-10-2026 used the Dutch spellings and the old paths; both are still
+honoured, so one set works in this checkout and in the public one.
 
     .venv/bin/python regression.py           # run the set
-    .venv/bin/python regression.py --fresh   # re-extract landmarks first
+    .venv/bin/python regression.py --fresh    # re-extract landmarks first
 
-Landmark tracks are cached in output/counttest/cache/ so a threshold change
-tests in seconds. THE CACHE HOLDS EXTRACTION OUTPUT: anything changed inside
+Landmark tracks are cached in output/counttest/cache/ so a threshold change tests
+in seconds. THE CACHE HOLDS EXTRACTION OUTPUT: anything changed inside
 extract_track itself (candidate selection, teleport rejection) is invisible to
 a cached run, so pass --fresh after touching that code.
 """
@@ -35,15 +35,14 @@ import analyse as A
 SET_PATH = Path("output/counttest/regression-set.json")
 CACHE_DIR = Path("output/counttest/cache")
 
-# Sets written before this tool was translated live under the old Dutch paths.
-# Honoured so an existing set keeps working; new ones use the paths above.
+# The names this project used before 27-10-2026. An existing set keeps working
+# untouched rather than being migrated, so the ground truth is never rewritten
+# by a tooling change.
 LEGACY_SET_PATH = Path("output/teltest/regressieset.json")
 LEGACY_CACHE_DIR = Path("output/teltest/cache")
-
-
-def _span(wanted):
-    lo, hi = (wanted, wanted) if isinstance(wanted, (int, float)) else (wanted[0], wanted[-1])
-    return int(lo), int(hi)
+# Entry keys used before the same rename. Kept on one line so a translation
+# pass cannot quietly turn the fallback into a second lookup of the new key.
+LEGACY_KEYS = {"tolerance": "tolerantie", "reason": "reden"}  # pre-rename
 
 
 def _resolve_paths():
@@ -51,6 +50,11 @@ def _resolve_paths():
     if SET_PATH.exists() or not LEGACY_SET_PATH.exists():
         return SET_PATH, CACHE_DIR
     return LEGACY_SET_PATH, LEGACY_CACHE_DIR
+
+
+def _span(wanted):
+    lo, hi = (wanted, wanted) if isinstance(wanted, (int, float)) else (wanted[0], wanted[-1])
+    return int(lo), int(hi)
 
 
 def _load_track(entry, refresh, cache_dir):
@@ -98,9 +102,9 @@ def main():
         events = A.detect_events(track, signals)
         counts = {"pulls": sum(1 for e in events if e.kind == "PULL"),
                   "kicks": sum(1 for e in events if e.kind == "KICK")}
-        # "tolerantie"/"reden" are the pre-rename spellings, still honoured.
-        tolerance = int(entry.get("tolerance", entry.get("tolerantie", 1)))
-        reason = entry.get("reason", entry.get("reden"))
+        tolerance = int(entry.get("tolerance",
+                                  entry.get(LEGACY_KEYS["tolerance"], 1)))
+        reason = entry.get("reason") or entry.get(LEGACY_KEYS["reason"])
         if tolerance != 1 and not reason:
             sys.exit(f"{entry['label']}: a widened tolerance needs a 'reason'.")
         for kind in ("pulls", "kicks"):

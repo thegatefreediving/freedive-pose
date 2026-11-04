@@ -22,8 +22,5 @@ else
   echo "For best results: install Homebrew (brew.sh) and run: brew install ffmpeg"
 fi
 
-# The drop folder is gitignored and therefore absent in a fresh clone.
-mkdir -p videos output
-
 echo
 echo "Done. Put a training video in the videos folder and double-click analyse.command."
