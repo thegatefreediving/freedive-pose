@@ -398,7 +398,13 @@ def _attempt_section(attempt, config) -> str:
                   f'human count, so a lap count can be wrong.</p>')
 
     glide_note = ""
-    if not attempt.shows_glide:
+    if attempt.discipline == "unknown":
+        glide_note = ('<p class="note">No glide figure is shown. Without a '
+                      'discipline the tool cannot tell a glide from a kick '
+                      'rhythm, and a figure that could be either is one it '
+                      'cannot defend. Run it again with <code>--discipline'
+                      '</code> to get one.</p>')
+    elif not attempt.shows_glide:
         glide_note = (f'<p class="note">No glide figure is shown for '
                       f'{_esc(attempt.discipline)}: in a continuous kick a gap '
                       f'between strokes is the rhythm, not a glide. The kick '

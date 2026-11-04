@@ -1159,6 +1159,11 @@ def build_summary(track: Track, events: list[Event],
             else:
                 lines.append(f"    glide total          0.0s  "
                              f"(no gap longer than {GLIDE_MIN_S:.1f}s)")
+        elif attempt.discipline == "unknown":
+            lines.append("    glide              not reported: without "
+                         "--discipline the tool cannot tell")
+            lines.append("                       a glide from a kick rhythm. "
+                         "See the kick rhythm above.")
         else:
             lines.append(f"    glide              not reported for "
                          f"{attempt.discipline}: a gap between kicks is the "
