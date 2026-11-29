@@ -11,6 +11,8 @@ contains, and what it cannot contain, is under Privacy.
 
 It is a measuring instrument, not a coach. It counts; you interpret.
 
+The tool is free and stays free. If it saves you some counting, you can [buy me a coffee](https://www.buymeacoffee.com/liampleijers).
+
 ## What it measures
 
 Per attempt, where an attempt is one dive rather than one video file:
