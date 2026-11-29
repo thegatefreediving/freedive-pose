@@ -134,7 +134,22 @@ HEADING_MIN_EVIDENCE_S = 1.0      # need at least this much moving footage
 # -- TURN: body axis rotating through the wall ------------------------------
 TURN_ROTATION_WINDOW_S = 1.2      # window the rotation is measured over
 TURN_MIN_ROTATION_DEG = 110.0     # rotation within that window to count as a turn
-TURN_MIN_INTERVAL_S = 4.0         # a lap is never shorter than this
+# How close two turns may be is not a number anyone can know in advance: it
+# depends on the pool, the diver and how much lane the camera sees. It is
+# derived per clip from how long the diver takes to cross the frame at their
+# own pace. Be warned that this is a weak bound. On the footage so far the
+# camera follows the diver and sees only three or four torso lengths of lane,
+# which works out at under two seconds, so it admits candidates rather than
+# settling them. What settles them is the reversal test below.
+TURN_MIN_INTERVAL_FLOOR_S = 1.0   # never go below this, however fast the diver
+
+# A turn reverses the direction of travel. That is what the word means, and it
+# is what separates a turn from the body rolling or the axis estimate
+# wobbling while the diver carries straight on. Measured pool-relative, so a
+# camera that pans does not read as the diver moving.
+TURN_TRAVEL_WINDOW_S = 3.0        # travel is measured over this, either side
+TURN_MIN_TRAVEL_REVERSAL_DEG = 90.0   # below this the diver kept going
+TURN_MIN_TRAVEL_TORSOS = 0.4      # less movement than this has no direction
 # A rotation alone is not a wall turn. A real turn leaves the heading reversed
 # and the diver swimming on; a diver surfacing rotates too, but pitches upright
 # (the apparent torso collapses from above) and stops stroking. Candidates that
@@ -846,6 +861,18 @@ class Event:
     time_s: float
     kind: str
     confidence: float
+    # How long the movement itself took, measured from the signal. A stroke
+    # is not an instant: without this the gaps between strokes add up to the
+    # whole attempt and a DNF dive reads as 99% glide.
+    duration_s: float = 0.0
+
+    @property
+    def start_s(self) -> float:
+        return self.time_s - self.duration_s / 2.0
+
+    @property
+    def end_s(self) -> float:
+        return self.time_s + self.duration_s / 2.0
 
 
 def _detection_density(track: Track, frame: int, half_window_s: float = 0.25) -> float:
@@ -972,12 +999,17 @@ def _alternating_kicks(track: Track, signals: "Signals") -> list[tuple[int, floa
     if swing <= 0:
         return []
     spacing = max(1, int(round(KICK_MIN_SPACING_OF_PERIOD * period * track.fps)))
-    found: list[tuple[int, float]] = []
+    found: list[tuple[int, float, float]] = []
     for polarity in (filtered, -filtered):
         peaks, props = find_peaks(polarity,
                                   prominence=KICK_PROMINENCE_OF_SWING * swing,
                                   distance=spacing)
-        found.extend(zip(peaks.tolist(), props["prominences"].tolist()))
+        # A cycle holds one stroke per leg, so a stroke occupies about half
+        # of it. Taken from the rhythm rather than measured, because the
+        # difference signal has no resting shape to measure an excursion
+        # against. Glide is not reported in a fin discipline anyway.
+        found.extend((int(p), float(h), period / 2.0)
+                     for p, h in zip(peaks, props["prominences"]))
     return sorted(found)
 
 
@@ -1005,7 +1037,96 @@ def _symmetric_kicks(track: Track, signals: "Signals") -> list[tuple[int, float]
         rate,
         prominence=KICK_TUCK_PROMINENCE_OF_RATE * typical,
         distance=max(1, int(round(KICK_TUCK_MIN_INTERVAL_S * track.fps))))
-    return sorted(zip(peaks.tolist(), props["prominences"].tolist()))
+    # The kick is found in the rate of shortening but measured on the length
+    # itself: it lasts as long as the legs stay drawn up out of their straight
+    # resting shape. The straight shape is the signal's own upper plateau.
+    rest = float(np.percentile(common, 75))
+    out = []
+    for p, h in zip(peaks, props["prominences"]):
+        # The rate peaks while the legs are still drawing in, so the shortest
+        # point comes a moment later; measure the excursion from there.
+        window = common[int(p):min(len(common),
+                                   int(p) + int(round(2.0 * track.fps))) + 1]
+        bottom = int(p) + (int(np.argmin(window)) if len(window) else 0)
+        out.append((int(p), float(h),
+                    _excursion_seconds(common, bottom, track.fps, rest)))
+    return sorted(out)
+
+
+def _min_lap_seconds(track: Track, torso_med: float,
+                     pool_pos: np.ndarray) -> float:
+    """How long the diver takes to cross the frame, at their own pace.
+
+    A lap cannot be shorter than the time to cross what the camera can see,
+    which is the only distance in the footage the tool actually knows. Both
+    halves come from the clip: the frame measured in the diver's own torso
+    lengths, and the speed from their pool-relative track.
+    """
+    if not np.isfinite(torso_med) or torso_med <= 1.0:
+        return TURN_MIN_INTERVAL_FLOOR_S
+    steps = np.linalg.norm(np.diff(pool_pos, axis=0), axis=1) * track.fps
+    steps = steps[np.isfinite(steps)]
+    if not len(steps):
+        return TURN_MIN_INTERVAL_FLOOR_S
+    speed = float(np.percentile(steps, 75))
+    if speed <= 0:
+        return TURN_MIN_INTERVAL_FLOOR_S
+    across = min(track.width, track.height) / torso_med
+    return max(across / speed, TURN_MIN_INTERVAL_FLOOR_S)
+
+
+def _travel_reversal(pool_pos: np.ndarray, frame: int,
+                     fps: float) -> float | None:
+    """Degrees between the direction of travel before and after a candidate.
+
+    None when the diver barely moved on one side, where a direction does not
+    exist to compare.
+    """
+    window = max(1, int(round(TURN_TRAVEL_WINDOW_S * fps)))
+    before = pool_pos[max(0, frame - window):frame + 1]
+    after = pool_pos[frame:min(len(pool_pos), frame + window + 1)]
+    if len(before) < 2 or len(after) < 2:
+        return None
+    vb = before[-1] - before[0]
+    va = after[-1] - after[0]
+    nb, na = float(np.linalg.norm(vb)), float(np.linalg.norm(va))
+    if nb < TURN_MIN_TRAVEL_TORSOS or na < TURN_MIN_TRAVEL_TORSOS:
+        return None
+    cosine = float(np.clip(vb @ va / (nb * na), -1.0, 1.0))
+    return float(np.degrees(np.arccos(cosine)))
+
+
+def _excursion_seconds(signal: np.ndarray, frame: int, fps: float,
+                       rest: float) -> float:
+    """How long the signal stays more than halfway out to its extreme.
+
+    A stroke has a resting shape and a working shape: in no fins the legs are
+    straight through the glide and drawn up through the kick, and the arms sit
+    at full reach through the glide and travel through the pull. The movement
+    lasts as long as the signal is displaced past the midpoint between the
+    two, which is a level crossing and nothing more.
+
+    This replaces measuring the width of a peak in a derivative, which on a
+    signal with a wandering baseline gave a breaststroke kick a length of
+    8.7 seconds. The stroke lengths then added up to 43.7 seconds inside a
+    27.9 second attempt, which is its own proof that the measurement was wrong.
+    """
+    if frame < 0 or frame >= len(signal):
+        return 0.0
+    extreme = float(signal[frame])
+    if not np.isfinite(extreme) or not np.isfinite(rest):
+        return 0.0
+    level = (rest + extreme) / 2.0
+    if rest <= extreme:
+        return 0.0
+    start = frame
+    while start > 0 and signal[start - 1] < level:
+        start -= 1
+    end = frame
+    last = len(signal) - 1
+    while end < last and signal[end + 1] < level:
+        end += 1
+    return (end - start) / fps
 
 
 def _merge_peaks(peaks: list[tuple[int, float]],
@@ -1051,6 +1172,8 @@ def detect_events(track: Track, signals: Signals,
         discipline not in ("dnf", "monofin") and _alternates(signals, fps))
 
     if not per_leg:
+        fallback: list[tuple[int, float]] = []
+        widths: dict[int, float] = {}
         for velocity in signals.knee_velocity_legs.values():
             peaks, props = find_peaks(
                 velocity,
@@ -1058,16 +1181,19 @@ def detect_events(track: Track, signals: Signals,
                 prominence=KICK_MIN_PROMINENCE,
                 distance=max(1, int(round(KICK_MIN_INTERVAL_S * fps))),
             )
-            per_leg.extend(zip(peaks.tolist(), props["peak_heights"].tolist()))
-        per_leg = _merge_peaks(per_leg, int(round(KICK_MERGE_S * fps)))
+            fallback.extend(zip(peaks.tolist(), props["peak_heights"].tolist()))
+            widths.update({int(p): KICK_MIN_INTERVAL_S for p in peaks})
+        per_leg = [(p, h, widths.get(p, 0.0))
+                   for p, h in _merge_peaks(fallback,
+                                            int(round(KICK_MERGE_S * fps)))]
 
-    strength_scale = None
-    for peak, height in per_leg:
+    for peak, height, duration in per_leg:
         # Prominences are deg/s on the per-knee route and torso lengths on the
         # difference route, so each is scaled against its own typical swing.
         strength = height / max(_kick_swing(signals, fps, alternating), 1e-9)
         events.append(Event(int(peak), track.time_of(int(peak)), "KICK",
-                            _confidence(track, int(peak), "KICK", strength)))
+                            _confidence(track, int(peak), "KICK", strength),
+                            duration_s=duration))
 
     # PULL: minima of the wrist-to-hip axial distance (hands arriving at the hips).
     pull_peaks, pull_props = find_peaks(
@@ -1078,13 +1204,22 @@ def detect_events(track: Track, signals: Signals,
     lookback = max(1, int(round(PULL_REACH_LOOKBACK_S * fps)))
     for peak, prominence in zip(pull_peaks, pull_props["prominences"]):
         lo = max(0, int(peak) - lookback)
-        reach = float(np.nanmax(signals.wrist_axial[lo:int(peak) + 1]))
+        window = signals.wrist_axial[lo:int(peak) + 1]
+        reach = float(np.nanmax(window))
         travel = reach - float(signals.wrist_axial[int(peak)])
         if travel < PULL_MIN_REACH_TRAVEL_TORSOS:
             continue  # hands were already at the hips; that is posture, not a pull
         strength = travel / (2.0 * PULL_MIN_REACH_TRAVEL_TORSOS)
+        # The hands rest at full reach through a glide, so the time since the
+        # reach was at its highest is not the pull: it is the glide plus the
+        # pull. Measure the excursion instead, the stretch where the hands are
+        # more than halfway in from that reach.
+        duration = _excursion_seconds(signals.wrist_axial, int(peak), fps,
+                                      float(np.percentile(
+                                          signals.wrist_axial, 75)))
         events.append(Event(int(peak), track.time_of(int(peak)), "PULL",
-                            _confidence(track, int(peak), "PULL", strength)))
+                            _confidence(track, int(peak), "PULL", strength),
+                            duration_s=duration))
 
     # TURN: the body axis swinging through roughly half a rotation, qualified
     # (see the config block): the heading must stay reversed, the torso must
@@ -1097,10 +1232,16 @@ def detect_events(track: Track, signals: Signals,
     torso_med = float(np.nanmedian(torso_len[track.detected])) if track.detected.any() else float("nan")
     n = track.n_frames
 
+    # Pool-relative hip track, in torso lengths: the diver's own path with the
+    # camera's travel taken back out.
+    pool_pos = (mid_hp - np.cumsum(track.camera_step, axis=0)) / (
+        torso_med if np.isfinite(torso_med) and torso_med > 1.0 else 1.0)
+    min_lap_s = _min_lap_seconds(track, torso_med, pool_pos)
+
     turn_peaks, turn_props = find_peaks(
         np.abs(signals.axis_rotation),
         height=TURN_MIN_ROTATION_DEG,
-        distance=max(1, int(round(TURN_MIN_INTERVAL_S * fps))),
+        distance=max(1, int(round(min_lap_s * fps))),
     )
     for peak, height in zip(turn_peaks, turn_props["peak_heights"]):
         p = int(peak)
@@ -1120,6 +1261,14 @@ def detect_events(track: Track, signals: Signals,
                 >= TURN_MIN_TORSO_SHARE * torso_med)
         swims_on = bool(np.any((stroke_frames > p)
                                & (stroke_frames <= p + int(round(TURN_STROKE_AFTER_S * fps)))))
+
+        reversal = _travel_reversal(pool_pos, p, fps)
+        if (flat and swims_on and reversal is not None
+                and reversal < TURN_MIN_TRAVEL_REVERSAL_DEG):
+            # Still swimming the same way: the body rolled, the diver did not
+            # turn. Not a lap boundary and not a surface either, so drop it.
+            continue
+
         kind = "TURN" if (flat and swims_on) else "SURFACE"
         strength = height / 180.0
         events.append(Event(p, track.time_of(p), kind,
@@ -1133,13 +1282,25 @@ def detect_events(track: Track, signals: Signals,
 # Summary
 # ---------------------------------------------------------------------------
 
-def _glide_intervals(times: list[float]) -> list[tuple[float, float]]:
-    """The gaps between consecutive strokes that are long enough to be a glide.
+def _glide_intervals(strokes: list["Event"]) -> list[tuple[float, float]]:
+    """The stretches between strokes where the diver is doing nothing.
 
-    Returned as intervals rather than lengths, because a gap can straddle the
-    boundary between two phases and only the part inside a phase belongs to it.
+    Measured from the END of one stroke to the START of the next, because a
+    stroke is a movement with a length and not an instant. Counting centre to
+    centre charges the glide with the strokes themselves: a no-fins dive with
+    fifteen strokes over 28 seconds came out at 99% glide, which cannot be
+    true, since the strokes have to happen somewhere in those 28 seconds.
+
+    Returned as intervals rather than lengths, because a glide can straddle
+    the boundary between two phases and only the part inside a phase belongs
+    to it.
     """
-    return [(a, b) for a, b in zip(times, times[1:]) if b - a >= GLIDE_MIN_S]
+    out: list[tuple[float, float]] = []
+    for first, second in zip(strokes, strokes[1:]):
+        start, end = first.end_s, second.start_s
+        if end - start >= GLIDE_MIN_S:
+            out.append((start, end))
+    return out
 
 
 def _overlap(interval: tuple[float, float], start: float, end: float) -> float:
@@ -1224,7 +1385,7 @@ class Attempt:
 
     @property
     def glide_intervals(self) -> list[tuple[float, float]]:
-        return _glide_intervals([e.time_s for e in self.strokes])
+        return _glide_intervals(self.strokes)
 
     @property
     def glides(self) -> np.ndarray:

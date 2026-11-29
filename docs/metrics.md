@@ -4,7 +4,7 @@ Every number the tool produces, how it is calculated, what a coach can do with i
 and how far it can be trusted today. If a number is not in this file, it should not
 be in a report.
 
-Last updated 29-11-2026 (third pass, no-fins added). When a threshold in `analyse.py` changes, change it here in
+Last updated 29-11-2026 (fourth pass: turns and glide). When a threshold in `analyse.py` changes, change it here in
 the same commit.
 
 ## How far to trust a number
@@ -30,7 +30,7 @@ a timestamp. Everything else is counted or measured between these events.
 | **KICK (fins)** | Each extreme of the difference between the two projected leg lengths. See "How a kick is counted" below. | **Indication.** Five of six counted bifin windows inside the bar; leave-one-out 2 of 6. |
 | **KICK (no fins)** | Each fast draw-in of both legs together: one breaststroke movement. | **Indication.** Three counted windows, all inside the bar, leave-one-out 3 of 3. **All three are one diver in one clip.** |
 | **PULL** | The hands travel from a reach to the hips, measured along the body axis (hips to shoulders) in torso lengths, so camera distance does not matter. Only a real reach-then-drop cycle counts: hands resting at the hips while the body rolls do not. | **Tested on bifins only** (20-9-2026): exact on two counted windows. DNF: not tested, and earlier DNF pull counts are suspect. |
-| **TURN** | The body axis rotates more than 110 degrees within 1.2 s and stays turned, with a stroke following. The camera's own rotation is subtracted first. | Not tested. |
+| **TURN** | The body axis rotates more than 110 degrees within 1.2 s, stays turned, the torso still lies flat, swimming continues, **and the direction of travel reverses**. The camera's own rotation and translation are subtracted first. | Not tested. |
 | **SURFACE** | A large rotation after which the diver stops swimming or comes upright. Never splits a lap. | Not tested. |
 
 A "stroke" in the rest of this file means a pull or a kick.
@@ -85,7 +85,7 @@ the real dive.
 | **Pulls per minute** | pulls over the duration | calm or rushed, for the arms | Indication |
 | **Kicks per minute** | kicks over the duration. **Never added to the pulls:** 11 pulls and 71 kicks reading as one rate is a figure no coach can use | calm or rushed, for the legs | Indication |
 | **Kick rhythm** | the median time between two kicks, with the 25th to 75th percentile as the spread | is the rhythm steady, and does it hold | Indication |
-| Glide total, glide share | every gap between two strokes longer than 0.8 s (`GLIDE_MIN_S`) counts as glide; share = glide time over duration. **DNF only** | patience and oxygen economy | Indication. The 0.8 s threshold decides the number: move it and the share moves |
+| Glide total, glide share | every stretch between the **end** of one stroke and the **start** of the next, longer than 0.8 s (`GLIDE_MIN_S`); share = glide time over duration. **DNF only** | patience and oxygen economy | Indication. The 0.8 s threshold decides the number: move it and the share moves |
 | Longest glide | the largest single gap. **DNF only** | how long a diver holds a glide | Indication |
 | Start, middle, end | the same counts over the first 20%, middle 60% and last 20% of the attempt (`PHASE_SPLIT`). A glide crossing a boundary counts only for the part inside the phase | does the diver speed up at the end (contractions, unease) or hold the rhythm | Indication. Only meaningful for attempts of 20 s or more |
 | Finish ratio | the rate of **one stroke kind** at the end divided by its rate at the start; above 1.15 reads as a wind-up, below 0.85 as a fade. Empty when the start phase holds fewer than 3 of that kind, because the denominator would be noise | the same question in one number | Indication, **but see known problems** |
@@ -184,6 +184,70 @@ which is physiology rather than a fit.
 undulation is symmetric like a breaststroke kick but fast and continuous, so
 this detector, tuned for a slow single tuck, will almost certainly undercount
 it. Treat monofin figures as a hint.
+
+## A turn reverses the direction of travel (29-11-2026)
+
+On one session the tool found two turns inside the first six seconds, giving
+laps of 4.2 and 6.1 seconds, so the overlay announced "lap 3" while the diver
+was still on his first length.
+
+A fixed minimum lap time was the obvious patch and it is the wrong one, because
+nobody can know in advance how short a lap can be: it depends on the pool, the
+diver and how much lane the camera sees.
+
+**What was asked first, and what it gave.** The suggestion was to derive the
+minimum from how long the diver takes to cross the frame. Measured: the camera
+follows the diver and sees three to four torso lengths of lane, and the diver
+covers two torso lengths a second, so crossing the frame takes about 1.7
+seconds. That does not exclude a 4.2 second lap. It is a real bound and far too
+weak to settle anything, so it is used only to space out candidates and the
+fixed 4-second constant is gone.
+
+**What settles it is the meaning of the word.** A turn reverses the direction
+of travel. Measuring the diver's pool-relative path three seconds either side
+of each candidate separates them completely:
+
+| Candidate | Angle between travel before and after | |
+|---|---|---|
+| 4.3 s | 23 degrees | kept going, not a turn |
+| 10.4 s | 9 degrees | kept going, not a turn |
+| 27.9 s | 179 degrees | turned |
+| 51.4 s | 160 degrees | turned |
+
+A candidate that rotates the body axis without reversing the travel is the
+diver rolling, or the axis estimate wobbling. It is dropped: not a lap
+boundary, and not a surface either. That session now reads three laps of 27.8,
+23.6 and 26.0 seconds.
+
+**Turn detection stays "not tested."** No human has counted turns in any
+window. This removes a failure anyone could see; it does not make the count
+measured.
+
+## A stroke takes time (29-11-2026)
+
+A no-fins attempt reported **99% glide** over 27.9 seconds containing 15
+strokes. It cannot be: the strokes have to happen somewhere in those seconds.
+
+The cause was that a stroke was a moment. Glide was the gap from one stroke's
+timestamp to the next, so the gaps tiled the whole attempt and nearly all of
+them cleared the 0.8 second bar.
+
+**A stroke now carries a length, measured from the signal.** A stroke has a
+resting shape and a working shape: in no fins the legs are straight through the
+glide and drawn up through the kick, and the arms sit at full reach through the
+glide and travel through the pull. The movement lasts as long as the signal
+stays displaced past the midpoint between the two. Glide is the time between
+the end of one stroke and the start of the next.
+
+That measurement replaced a first attempt that took the width of a peak in the
+rate of change. On a signal with a wandering baseline it gave a breaststroke
+kick a length of 8.7 seconds, and the stroke lengths added up to 43.7 seconds
+inside a 27.9 second attempt, which is its own proof that it was wrong.
+
+The same clip now reads **42% and 33% glide** on its two attempts, with pulls
+of about two seconds and kicks of about half a second. **Glide stays
+"indication":** nobody has timed a stroke by hand, so what is fixed here is an
+impossible number, not an unverified one.
 
 ## Where the kick count stands (29-11-2026, third pass)
 
