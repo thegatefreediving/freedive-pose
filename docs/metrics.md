@@ -275,7 +275,7 @@ All three inside the bar. Leave-one-out is **3 of 3**, and the constant the
 folds choose barely moves: 4.5, 4.8, 5.0.
 
 **That is a good result on a weak sample.** All three windows are the same
-diver in the same clip, so they share her technique, her body, the camera
+diver in the same clip, so they share one diver's technique and body, the camera
 position and the water. Leave-one-out across three windows of one dive tests
 the constant, not the diver. A second diver could undo this.
 

@@ -91,8 +91,7 @@ so it is not yet shown to work on footage it was not fitted to.
 breaststroke draw-in of both legs together. Run through the fin detector it
 read 49 kicks on a window a person counted 3. Counted on both legs together,
 all three windows land inside the bar and hold up when each is held out of the
-fitting. **All three windows are the same diver in one clip**, so they share
-her technique, her body, the camera and the water: an encouraging result on a
+fitting. **All three windows are the same diver in one clip**, so they share one diver's technique and body, the camera and the water: an encouraging result on a
 weak sample, not a tested one. Both pulls and kicks in no-fins are
 **indication**.
 
