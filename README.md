@@ -68,20 +68,30 @@ and kicks in a window by hand, and the tool has to agree. The bar is at most one
 off per window. Everything in the table below comes from counted windows held in
 a regression set; no other figures are claimed.
 
-| discipline | counted windows | counters | pulls | kicks |
+| discipline | counted windows | divers | pulls | kicks |
 | --- | --- | --- | --- | --- |
-| bifins | 2 | 1 | exact on both windows | one within the bar (19 against 20 to 21), one three over (28 against 25) |
+| bifins | 6 | 4 | **within one on every window** | **off by 5, 16, 16, 6 and 11 on five of six** |
 | DNF | 0 | none | not counted | not counted |
 | monofin | 0 | none | not counted | not counted |
 
-The window that reads three over starts on the wall push-off, where the splash
-hides kicks the counter could not see. That is why the counting protocol below
-says to start a window after the push-off settles, and the window is kept in the
-set with its reason written down rather than quietly dropped.
+**Pulls hold up.** Six windows, four divers, two camera setups, every one
+within one of the human count.
 
-**So: bifin kicks are roughly right and bifin pulls were exact on two windows
-counted by one person. Nothing is established for DNF or monofin.** If you count
-a window in any discipline, that is the most useful thing you can contribute.
+**Kicks do not.** Two windows were counted in September and the kick threshold
+was fitted to them. Four more were counted in November, from three other
+recordings, and the detector missed all four in both directions: 20 against 36,
+19 against 35, 39 against 33, 23 against 34. One recording was not enough to
+calibrate on.
+
+Every kick figure in the output is therefore labelled **indication**, including
+kicks per minute and the kick rhythm. The cause is measured and written down:
+seen from overhead the knee angle carries only 14 to 37 per cent of its
+spectral energy at the rate a person counts, against 54 to 75 per cent for the
+projected leg length. Replacing the signal is the open work.
+
+**If you count a window, in any discipline, that is the most useful thing you
+can contribute.** Especially DNF or monofin, where nothing at all is
+established.
 
 ### Running the count test yourself
 
@@ -183,11 +193,14 @@ problems rather than software problems.
 1. **Use a tripod, or rest the camera on something.** Camera movement rotates the
    diver in the image without the diver turning. It is compensated for, but every
    measurement is then read off a moving reference.
-2. **Film close. Avoid wide shots.** This is the one that bites hardest. On a wide
-   overhead shot the skeleton has been seen to lock onto a dark T-shaped lane
-   marking on the pool floor and produce events from it. It is also what the model
-   itself asks for: the model card puts people further than about four metres from
-   the camera out of scope.
+2. **Film close, and keep the whole lane and the fins in frame.** This is the
+   one that bites hardest. On a wide overhead shot the skeleton has been seen to
+   lock onto a dark T-shaped lane marking on the pool floor and produce events
+   from it, and the model card puts people further than about four metres from
+   the camera out of scope. It is not only the tool's problem: of seven windows
+   picked for a count test, two could not be counted by a person either, because
+   the fins left the frame. If a human cannot count it, it cannot be used to
+   check the tool.
 3. **Start the window after the push-off.** The splash around a push-off both
    hides kicks from a human counter and adds kicks for the detector, which makes
    the comparison meaningless at exactly the point you are trying to measure.

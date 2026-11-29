@@ -40,9 +40,21 @@ TRUST_BLURB = {
 }
 
 
-def stroke_trust(discipline: str) -> str:
-    """Pulls and kicks are counted the same way in every discipline, but only
-    bifins has been checked against a human count."""
+def stroke_trust(discipline: str, kind: str = "PULL") -> str:
+    """How far a stroke count can be trusted, per discipline and per kind.
+
+    Pulls hold up: every counted window is within the bar, across four divers
+    and two camera setups.
+
+    Kicks do not, and said "tested" for longer than they had earned it. The
+    count test of 29-11 added four bifin windows from three more recordings
+    and the detector missed all four, in both directions: 36 counted against
+    20 found, 35 against 19, 33 against 39, 34 against 23. The September
+    calibration fitted one recording. Until the whole set is inside the bar a
+    kick count is an indication, whatever the discipline.
+    """
+    if kind == "KICK":
+        return TRUST_INDICATION
     return TRUST_TESTED if discipline == "bifins" else TRUST_UNTESTED
 
 
@@ -53,7 +65,9 @@ METRICS = {
     "pulls": ("Pulls", "Hands travelling from a reach to the hips, along the "
                        "body axis.", None),
     "kicks": ("Kicks", "The knee straightening faster than 42 degrees per "
-                       "second. Two legs within 0.15 s count as one kick.",
+                       "second. Two legs within 0.15 s count as one kick. "
+                       "Known to miss and to over-count: see the note at the "
+                       "foot of this page.",
               None),
     "turns": ("Turns", "The body axis rotating more than 110 degrees and "
                        "staying turned, with a stroke after it.",
@@ -304,15 +318,16 @@ def _attempt_section(attempt, config) -> str:
     glides = attempt.glides
     kick_intervals = attempt.intervals("KICK")
 
+    kick_trust = stroke_trust(attempt.discipline, "KICK")
     tiles = [
         _tile(f"{attempt.duration_s:.1f}s", "duration", TRUST_INDICATION),
         _tile(str(attempt.count("PULL")), "pulls", trust),
-        _tile(str(attempt.count("KICK")), "kicks", trust),
+        _tile(str(attempt.count("KICK")), "kicks", kick_trust),
         _tile(str(attempt.count("TURN")), "turns", TRUST_UNTESTED),
     ]
     rates = [
         _tile(f"{attempt.per_minute('PULL'):.1f}", "pulls_per_min", trust),
-        _tile(f"{attempt.per_minute('KICK'):.1f}", "kicks_per_min", trust),
+        _tile(f"{attempt.per_minute('KICK'):.1f}", "kicks_per_min", kick_trust),
     ]
     if len(kick_intervals):
         rates.append(_tile(
@@ -469,9 +484,16 @@ gives numbers that look exact and mean little.</p>
 <p><strong>How far to trust a number.</strong> Every figure on this page carries
 one of three labels.</p>
 <dl>{trust_rows}</dl>
-<p>Counts have only been checked against a human count for bifins, on two
-windows counted by one person. DNF and monofin have never been counted, so
-every figure in those disciplines is a hint rather than a measurement.</p>
+<p><strong>Kick counts are an indication, not a measurement.</strong> Six
+bifin windows have been counted by hand across four divers. Pulls come out
+within one on every window. Kicks do not: on the four counted on 29-11 the
+detector read 20 where a person counted 36, 19 against 35, 39 against 33 and
+23 against 34, missing in three and over-counting in one. The thresholds were
+fitted to a single recording in September and do not carry to other footage.
+Anything built on a kick count, including kicks per minute and the kick
+rhythm, inherits that.</p>
+<p>DNF and monofin have never been counted at all, so every figure in those
+disciplines is a hint rather than a measurement.</p>
 <p>Everything was calculated on this machine. No footage was uploaded
 anywhere.</p>
 </div>

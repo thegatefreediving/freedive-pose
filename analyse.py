@@ -98,6 +98,10 @@ PULL_MIN_INTERVAL_S = 0.60        # no two pulls closer than this
 PULL_MIN_REACH_TRAVEL_TORSOS = 0.5  # required drop from the preceding reach
 PULL_REACH_LOOKBACK_S = 2.0         # how far back the reach may lie
 
+# A torso this far below the clip's median is a broken estimate rather than a
+# distant diver, and every torso-normalised signal divides by it.
+TORSO_MIN_SHARE_OF_MEDIAN = 0.35
+
 # -- Camera motion ---------------------------------------------------------
 # Handheld footage pans and rolls, which rotates the body axis in the image
 # without the diver turning at all. We estimate the frame-to-frame rotation of
@@ -427,12 +431,28 @@ def _reject_teleports(xy: np.ndarray, detected: np.ndarray,
     is believed as a genuine re-acquisition only when the new spot has both
     lasted TELEPORT_RECOVER_FRAMES frames and SWUM at least
     TELEPORT_RECOVER_MOVE_TORSOS pool-relative: a diver picked up elsewhere
-    moves; a floor marking never does, however long the model stares at it."""
+    moves; a floor marking never does, however long the model stares at it.
+
+    Distances are measured against the median torso over the whole clip, so one
+    bad detection cannot set the scale for the rest of it."""
     out = detected.copy()
     mid_hip = (xy[:, L_HIP] + xy[:, R_HIP]) / 2.0
     mid_shoulder = (xy[:, L_SHOULDER] + xy[:, R_SHOULDER]) / 2.0
     torso = np.linalg.norm(mid_shoulder - mid_hip, axis=1)
     pos = mid_hip - np.cumsum(camera_step, axis=0)
+
+    # The scale reference is the median torso over the clip, not the anchor's
+    # own. Taking it from one frame let a single bogus detection set the scale
+    # for everything after it: a stray 11px "diver" shrank the allowed step to
+    # under 4px, so every real detection then read as a teleport and the
+    # recovery run could never stay consistent either. 588 of 600 frames were
+    # thrown away that way on a window that tracked at 99% inside a full run.
+    # A median cannot be moved by the outlier it is there to survive.
+    usable = torso[detected & np.isfinite(torso)]
+    usable = usable[usable > 1.0]
+    ref_torso = float(np.median(usable)) if len(usable) else 60.0
+    step_cap = TELEPORT_MAX_STEP_TORSOS * ref_torso
+
     last = None
     pending: list[int] = []
     rejected = 0
@@ -443,8 +463,6 @@ def _reject_teleports(xy: np.ndarray, detected: np.ndarray,
         if last is None:
             last = i
             continue
-        ref_torso = torso[last] if np.isfinite(torso[last]) and torso[last] > 1.0 else 60.0
-        step_cap = TELEPORT_MAX_STEP_TORSOS * ref_torso
         allowed = step_cap * min(i - last, TELEPORT_MAX_GAP_FRAMES)
         if float(np.linalg.norm(pos[i] - pos[last])) <= allowed:
             last = i
@@ -695,7 +713,16 @@ def compute_signals(track: Track) -> Signals:
     # so the signals do not change when the camera sits higher or lower.
     axis_vec = mid_shoulder - mid_hip
     torso_len = np.linalg.norm(axis_vec, axis=1)
-    safe_len = np.where(torso_len < 1e-6, np.nan, torso_len)
+    # Everything below is divided by the torso, so a frame where the torso
+    # estimate collapses does not give a slightly wrong number, it gives an
+    # enormous one: one frame of a counted window produced a leg length of 33
+    # torso lengths and swamped the whole signal. A torso far below the clip's
+    # own median is not a small diver, it is a broken estimate, so those frames
+    # are dropped and interpolated like any other gap.
+    plausible = torso_len[np.isfinite(torso_len) & (torso_len > 1.0)]
+    floor = (TORSO_MIN_SHARE_OF_MEDIAN * float(np.median(plausible))
+             if len(plausible) else 1.0)
+    safe_len = np.where(torso_len < max(floor, 1e-6), np.nan, torso_len)
     axis_unit = axis_vec / safe_len[:, None]
     # Do this before anything else uses the axis: an unresolved flip inverts the
     # pull signal as well as inventing turns.
@@ -1181,7 +1208,8 @@ def build_summary(track: Track, events: list[Event],
                 pulls = sum(1 for e in in_lap if e.kind == "PULL")
                 kicks = sum(1 for e in in_lap if e.kind == "KICK")
                 lines.append(f"      lap {lap + 1}: {end - start:5.1f}s  "
-                             f"{pulls:>2} pulls  {kicks:>2} kicks")
+                             f"{_count_word(pulls, 'pull'):>9}  "
+                             f"{_count_word(kicks, 'kick'):>9}")
 
         lines.append("")
         lines.append("    start / middle / end of the attempt:")
@@ -1311,6 +1339,12 @@ def _draw_debug_panel(frame: np.ndarray, track: Track, index: int,
                     max(1, int(round(scale))), cv2.LINE_AA)
 
 
+def _count_word(number: int, word: str) -> str:
+    """One pull is a pull, not "1 pulls". The panel is read by the person in
+    the video, so it should read like a sentence."""
+    return f"{number} {word}" if number == 1 else f"{number} {word}s"
+
+
 @dataclass
 class _CoachState:
     """What the coach panel shows at one instant.
@@ -1425,13 +1459,14 @@ def _draw_coach_panel(frame: np.ndarray, track: Track, index: int,
     if state.attempt is None:
         return
 
-    trust = report.stroke_trust(state.attempt.discipline)
+    trust = report.stroke_trust(state.attempt.discipline, "PULL")
+    kick_trust = report.stroke_trust(state.attempt.discipline, "KICK")
     rows = [
         (f"{state.elapsed_s:5.1f}s", "time into the attempt  ."
                                      "  first stroke to now"),
         (f"lap {state.lap}", "laps  .  turn detection not tested"),
-        (f"{state.pulls} pulls", f"pulls so far  .  {trust}"),
-        (f"{state.kicks} kicks", f"kicks so far  .  {trust}"),
+        (_count_word(state.pulls, "pull"), f"pulls so far  .  {trust}"),
+        (_count_word(state.kicks, "kick"), f"kicks so far  .  {kick_trust}"),
     ]
     if state.glide_s is not None:
         rows.append((f"{state.glide_s:4.1f}s glide",
@@ -1442,7 +1477,9 @@ def _draw_coach_panel(frame: np.ndarray, track: Track, index: int,
         number, seconds, pulls, kicks = state.lap_card
         _draw_card(frame,
                    [(f"{seconds:.1f}s", "time for that lap  .  indication"),
-                    (f"{pulls} pulls   {kicks} kicks", f"over the lap  .  {trust}")],
+                    (f"{_count_word(pulls, 'pull')}   "
+                     f"{_count_word(kicks, 'kick')}",
+                     f"over the lap  .  pulls {trust}, kicks {kick_trust}")],
                    scale,
                    (frame.shape[1] - int(round(300 * scale)) - margin, margin),
                    title=f"Lap {number} done")
@@ -1451,13 +1488,16 @@ def _draw_coach_panel(frame: np.ndarray, track: Track, index: int,
 def _draw_attempt_summary(frame: np.ndarray, attempt: "Attempt",
                           scale: float) -> None:
     """The card that stays up for a few seconds after the last stroke."""
-    trust = report.stroke_trust(attempt.discipline)
+    trust = report.stroke_trust(attempt.discipline, "PULL")
+    kick_trust = report.stroke_trust(attempt.discipline, "KICK")
     phases = attempt.phases()
     rows = [
         (f"{attempt.duration_s:.1f}s", "first stroke to last  .  indication"),
-        (f"{attempt.count('PULL')} pulls   {attempt.count('KICK')} kicks",
-         f"over the attempt  .  {trust}"),
-        (f"{attempt.count('TURN') + 1} laps", "turn detection not tested"),
+        (f"{_count_word(attempt.count('PULL'), 'pull')}   "
+         f"{_count_word(attempt.count('KICK'), 'kick')}",
+         f"over the attempt  .  pulls {trust}, kicks {kick_trust}"),
+        (_count_word(attempt.count("TURN") + 1, "lap"),
+         "turn detection not tested"),
     ]
     if attempt.shows_glide:
         glides = attempt.glides
