@@ -1,6 +1,7 @@
-# Pinned on 17-9-2026, verified on Python 3.14 / macOS arm64 (Apple silicon).
+# Pinned on 17-9-2026, re-pinned on 29-11-2026. Verified on Python 3.14 on
+# macOS (Apple silicon) and Windows 11 x64.
 #
-# Two things forced these pins, both worth knowing before anyone bumps them:
+# Three things forced these pins. Read them before bumping anything.
 #
 # 1. mediapipe 1.0.1 CRASHES on macOS arm64. The pose graph aborts in
 #    TensorsToDetectionsCalculator with "DrishtiMetalHelper ... Service is
@@ -11,7 +12,23 @@
 #    `mediapipe.solutions.pose` module (and its `model_complexity` argument)
 #    is not in them. analyse.py uses PoseLandmarker with the "heavy" model
 #    bundle, which is the same network the old model_complexity=2 selected.
+#
+# 3. OpenCV is pinned on opencv-contrib-python, NOT opencv-python, because
+#    that is the one mediapipe depends on, and it depends on it WITHOUT a
+#    version. A pin on opencv-python governed nothing: mediapipe pulled in
+#    the newest contrib alongside it, both write into the same cv2 package,
+#    and on a fresh install today the contrib one wins. That is how a
+#    Windows install on 29-11 ended up running OpenCV 5.1 while this file
+#    said 5.0.
+#
+#    The version matters. Frame decoding and the optical flow behind the
+#    camera-motion estimate both live in OpenCV, and on 5.1.0.95 the counted
+#    windows come out differently: four outside the bar instead of two, with
+#    one bifin window moving from 37 kicks to 31. A clean install on
+#    opencv-contrib-python 5.0.0.93 alone reproduces the regression exactly.
+#    Upgrading OpenCV is therefore a detection change: rerun
+#    `regressie.py --vers` on the new version before trusting a number.
 mediapipe==0.10.35
-opencv-python==5.0.0.93
+opencv-contrib-python==5.0.0.93
 scipy==1.18.1
 numpy==2.5.3

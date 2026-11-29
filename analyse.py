@@ -5,8 +5,9 @@ Reads an overhead pool video, runs MediaPipe Pose over every frame, writes an
 annotated mp4 and (unless --overlay-only) a CSV of detected pull / kick / turn
 events plus a summary of glide times, strokes per lap and tempo.
 
-Videos are personal data. Nothing here uploads, and nothing is written outside
-output/. See CONTRIBUTING.md.
+Videos are personal data. This code uploads nothing and writes nothing outside
+output/. MediaPipe underneath tries to send Google usage statistics, never
+footage or landmarks; see the Privacy section of the README. See CONTRIBUTING.md.
 
 Usage:
     python analyse.py videos/session.mp4 --overlay-only
@@ -321,19 +322,51 @@ SIGNAL_JOINTS = {
 # Environment
 # ---------------------------------------------------------------------------
 
+def ffmpeg_install_hint() -> str:
+    """The one command that installs ffmpeg on this machine.
+
+    On Windows the package is named exactly: both Gyan.FFmpeg and BtbN.FFmpeg
+    are in the winget repository under the name FFmpeg, and a bare
+    "winget install ffmpeg" can stop to ask which one was meant.
+    """
+    if sys.platform == "darwin":
+        return "brew install ffmpeg   (Homebrew first, from brew.sh)"
+    if sys.platform.startswith("win"):
+        return ("winget install --id Gyan.FFmpeg -e   "
+                "(then open a new terminal so it is found)")
+    return "your package manager, for example: sudo apt install ffmpeg"
+
+
 def find_ffmpeg() -> str | None:
     """Return the ffmpeg binary, or None. We encode without it if we must."""
     return shutil.which("ffmpeg")
 
 
 def ensure_model() -> Path:
-    """Download the pose model bundle once. It is gitignored, it is not our code."""
+    """Download the pose model bundle once. It is gitignored, it is not our code.
+
+    This is the only time the tool itself needs the internet. Without it the
+    first run used to stop on a bare urllib traceback, which tells a coach
+    nothing about what to do next.
+    """
     if MODEL_PATH.exists():
         return MODEL_PATH
     MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
     print(f"Pose model not found, downloading {MODEL_VARIANT} bundle (~30MB) ...")
     tmp = MODEL_PATH.with_suffix(".task.part")
-    urllib.request.urlretrieve(MODEL_URL, tmp)
+    try:
+        urllib.request.urlretrieve(MODEL_URL, tmp)
+    except (OSError, ValueError) as error:
+        # URLError, a timeout and a refused connection are all OSErrors.
+        # A half-written file would otherwise be mistaken for a model next time.
+        tmp.unlink(missing_ok=True)
+        sys.exit(
+            "\nCould not download the pose model.\n\n"
+            "The tool needs it once, on its first run: one file of about 30 MB.\n"
+            "After that it never needs the internet again.\n\n"
+            "Check that this computer is online and try again. If you are behind\n"
+            "a firewall, it must be allowed to reach storage.googleapis.com.\n\n"
+            f"(The underlying error was: {error})")
     tmp.rename(MODEL_PATH)
     print(f"  saved to {MODEL_PATH}")
     return MODEL_PATH
@@ -2340,7 +2373,7 @@ def main() -> None:
     if not find_ffmpeg() and not args.no_video:
         print("WARNING: ffmpeg is not installed. Falling back to OpenCV's own mp4")
         print("         encoder (mp4v): larger files, less portable than h264.")
-        print("         Install it with:  brew install ffmpeg")
+        print(f"         Install it with:  {ffmpeg_install_hint()}")
         print()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)

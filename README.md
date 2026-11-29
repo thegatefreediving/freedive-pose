@@ -5,7 +5,9 @@ Built at The Gate Freediving, Dahab.
 Pose analysis for pool freediving. Point it at a video of a dynamic length and it
 returns a timeline of every pull, kick and turn, the glide between them, and how
 the tempo changes from the start of the attempt to the finish. It runs on a
-laptop. Nothing is uploaded and no footage leaves the machine.
+laptop. No video, frame or body landmark ever leaves the machine. The pose
+library underneath does try to send Google anonymous usage statistics; what that
+contains, and what it cannot contain, is under Privacy.
 
 It is a measuring instrument, not a coach. It counts; you interpret.
 
@@ -127,11 +129,13 @@ has to be rerun through `regression.py` first. See `CONTRIBUTING.md`.
 
 ## Install
 
-Tested on macOS with Python 3.14. Linux and Windows are not tested; the
-dependencies are cross-platform but nobody has run it there, so treat it as
-unknown rather than supported.
+**Tested on:** macOS on Apple silicon, and Windows 11 x64, both with Python
+3.14. Linux is not tested: the dependencies are cross-platform but nobody has
+run it there, so treat it as unknown rather than supported.
 
-You need about 1 GB of space and ten minutes. No terminal knowledge.
+About 1 GB of space and ten minutes. No terminal knowledge.
+
+### macOS
 
 1. **Check you have Python 3.** Open Terminal, type `python3 --version` and
    press enter. If it answers with a version number you are fine. If it offers
@@ -144,11 +148,7 @@ You need about 1 GB of space and ten minutes. No terminal knowledge.
 4. **Install ffmpeg** if step 3 said it was missing. Not required, but without
    it the videos come out larger and in a codec some players dislike. Install
    Homebrew from brew.sh, then `brew install ffmpeg`.
-5. **Put a video in `videos/` and double-click `analyse.command`.** The first
-   run downloads the pose model, about 30 MB, so give it a minute of internet.
-   After that the tool never needs the network again.
-
-The report opens by itself when it finishes. Everything else lands in `output/`.
+5. **Put a video in `videos/` and double-click `analyse.command`.**
 
 From a terminal, if you prefer:
 
@@ -156,6 +156,51 @@ From a terminal, if you prefer:
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
+
+### Windows
+
+1. **Install Python 3.14 from [python.org](https://www.python.org/downloads/).**
+   On the first screen of the installer, **tick "Add python.exe to PATH"**. If
+   you miss it, `python` will not be found and only the `py` launcher works,
+   which is fine as long as you use it as below.
+2. **Put the folder somewhere you will find it**, for example in Documents.
+3. **Double-click `install.bat`**, or do the same by hand in PowerShell, from
+   inside the folder:
+
+   ```powershell
+   py -3.14 -m venv .venv
+   .venv\Scripts\python.exe -m pip install -r requirements.txt
+   ```
+
+   `py -3.14` works whether or not Python is on PATH. With the box ticked,
+   `python -m venv .venv` does the same.
+4. **Install ffmpeg** if the installer said it was missing:
+
+   ```powershell
+   winget install --id Gyan.FFmpeg -e
+   ```
+
+   Open a new window afterwards, or it will not be found yet. Keep the `--id`:
+   the winget repository holds two packages named FFmpeg, and without it winget
+   may stop to ask which one you meant.
+5. **Put a video in `videos` and double-click `analyse.bat`**, or from
+   PowerShell:
+
+   ```powershell
+   .venv\Scripts\python.exe analyse.py videos\session.mp4
+   ```
+
+**The manual PowerShell route is the tested one.** The two `.bat` files were
+written after the Windows test and have not yet been run on a real Windows
+machine. If one misbehaves, the commands above do the same thing.
+
+### Both platforms
+
+The first run downloads the pose model, about 30 MB, once. If the computer is
+offline it says so and tells you what to do, rather than stopping on an error.
+After that nothing in the tool needs the internet.
+
+The report opens by itself when it finishes. Everything else lands in `output/`.
 
 ### Why the versions are pinned, and why you should not bump them
 
@@ -167,9 +212,20 @@ python3 -m venv .venv
   in them. The "heavy" model bundle is the same network `model_complexity=2`
   used to select.
 
-Both were found by hitting them. If you upgrade and it stops working, that is
-why. Say which macOS and which chip you tested on, and rerun `regression.py
---fresh` before trusting any number afterwards.
+- **OpenCV is pinned on `opencv-contrib-python`, not `opencv-python`.**
+  MediaPipe depends on the contrib package without naming a version, so a pin
+  on the other one controlled nothing: a fresh install pulled in the newest
+  contrib, and that is the one Python loaded. That is how a Windows install ran
+  OpenCV 5.1 while the requirements said 5.0. **And the version changes the
+  numbers:** on 5.1.0.95 four counted windows fall outside the bar instead of
+  two, one moving from 37 kicks to 31, because frame decoding and the optical
+  flow behind the camera-motion estimate both live in OpenCV. A clean install
+  on `opencv-contrib-python` 5.0.0.93 alone reproduces the regression exactly.
+
+All three were found by hitting them. If you upgrade and it stops working, that
+is why. An OpenCV upgrade is a detection change, not housekeeping: say which
+system you tested on, and rerun `regression.py --fresh` before trusting any
+number afterwards.
 
 ## Use
 
@@ -235,7 +291,9 @@ Training videos show real, identifiable people. They are personal data, and this
 tool is built on that assumption rather than around it.
 
 - Everything runs locally. There is no upload, no hosting and no cloud
-  processing, and that is a fixed property rather than a current phase.
+  processing, and that is a fixed property rather than a current phase. No
+  video, frame or body landmark ever leaves the machine. See "What does leave
+  the machine" below for the one thing that tries to.
 - `videos/`, `output/`, `models/` and `athletes/` are gitignored and stay that
   way. Never commit a video, a frame export, a landmark file, or a filename that
   identifies a swimmer.
@@ -247,6 +305,41 @@ tool is built on that assumption rather than around it.
 
 The pose model's own card puts any form of surveillance or identity recognition
 explicitly out of scope. So does this project.
+
+### What does leave the machine
+
+**The tool itself sends nothing.** MediaPipe, the pose library it is built on,
+contains a Google usage-statistics uploader (Google calls it "clearcut") that
+tries to report to Google that a pose model ran. It shows in the log as:
+
+```
+Failed to send to clearcut: FAILED_PRECONDITION: Not valid for uploading until ...
+```
+
+**What it can contain.** We read the message definition compiled into the
+MediaPipe library (`mediapipe/util/analytics/mediapipe_log_extension.proto`).
+It has these fields and no others:
+
+- the platform, MediaPipe and Python versions, and an app identifier and
+  version;
+- which MediaPipe task ran, its running mode and graph name;
+- how long it took to start, its average and peak processing time per frame,
+  how long it ran, and how many frames it processed or dropped;
+- an error code, if something failed.
+
+**It has no field for images, video frames or body landmarks**, so none of
+those can be in it. Like any request over the internet, it shows Google the
+computer's IP address.
+
+**We found no supported way to switch it off.** MediaPipe's Python interface
+has no option for it, and the uploader is not in MediaPipe's public source: it
+ships only in the compiled package. To stop it, block the tool's network access
+with a firewall after the first run. Nothing in the tool needs the internet
+after the model download, and the uploader failing does no harm.
+
+**What we did not verify.** We read the definition; we did not capture a live
+message. So we cannot say what the app identifier is filled in with, or whether
+an upload has ever succeeded.
 
 ## Licence
 

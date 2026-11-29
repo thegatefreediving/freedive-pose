@@ -93,7 +93,7 @@ above. Both produced plausible numbers.
 
 Run `--overlay-only` on any new camera setup before you read a single figure.
 
-## Do not change the MediaPipe pin casually
+## Do not change the MediaPipe or OpenCV pin casually
 
 `requirements.txt` pins `mediapipe==0.10.35`, and the reason is written at the
 top of that file. MediaPipe 1.0.1 crashes on macOS arm64 inside the pose graph,
@@ -102,8 +102,13 @@ also ship the Tasks API only, so `solutions.pose` and its `model_complexity`
 argument no longer exist; the "heavy" model bundle is the same network that
 `model_complexity=2` used to select.
 
-If you bump it, say which platform you verified on, and rerun the regression
-with `--fresh`.
+OpenCV is pinned on `opencv-contrib-python`, the package mediapipe actually
+depends on, because a pin on `opencv-python` controlled nothing. Treat an OpenCV
+upgrade as a detection change: on 5.1 the counted windows come out differently,
+because frame decoding and the camera-motion estimate both live in OpenCV.
+
+If you bump either, say which platform you verified on, and rerun the
+regression with `--fresh`.
 
 ## Scope
 
