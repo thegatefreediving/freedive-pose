@@ -26,6 +26,35 @@ body:
     validations:
       required: true
   - type: dropdown
+    id: height
+    attributes:
+      label: Height of the diver (optional)
+      description: >-
+        Used only for averages, once enough divers are in a group that nobody can be picked out.
+        This issue is public and shows under your GitHub account, so leave it out if you would rather not share it.
+        If you counted someone else, only fill this in with their OK.
+      options:
+        - rather not say
+        - under 160 cm
+        - 160 to 169 cm
+        - 170 to 179 cm
+        - 180 to 189 cm
+        - 190 cm or more
+    validations:
+      required: false
+  - type: dropdown
+    id: gender
+    attributes:
+      label: Gender of the diver (optional)
+      description: Same as above. Public, optional, and only for averages.
+      options:
+        - rather not say
+        - woman
+        - man
+        - other
+    validations:
+      required: false
+  - type: dropdown
     id: angle
     attributes:
       label: Camera angle
