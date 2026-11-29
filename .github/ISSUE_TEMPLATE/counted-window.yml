@@ -1,0 +1,123 @@
+name: Counted window
+description: You counted the pulls and kicks in a window by hand. This is the most useful thing anyone can send.
+title: "Counted window: "
+labels: ["counted-window"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not attach the video, a frame from it, or anything that names the
+        swimmer.** Not in this form, not in a screenshot, not in a filename.
+        The footage stays on your laptop; only the numbers travel. If you are
+        counting someone other than yourself, ask them first.
+
+        Count after the push-off has settled. The splash hides kicks from you
+        and adds them for the detector, which makes that stretch useless for
+        comparison.
+  - type: dropdown
+    id: discipline
+    attributes:
+      label: Discipline
+      description: Monofin is the one nobody has counted yet.
+      options:
+        - bifins
+        - no fins (DNF)
+        - monofin
+    validations:
+      required: true
+  - type: dropdown
+    id: angle
+    attributes:
+      label: Camera angle
+      options:
+        - overhead
+        - overhead at a slight angle
+        - from the side, above water
+        - from the side, underwater
+        - other (say so in the notes)
+    validations:
+      required: true
+  - type: dropdown
+    id: mounting
+    attributes:
+      label: Was the camera held or resting on something?
+      description: A moving camera is compensated for, but every figure is then read off a moving reference.
+      options:
+        - tripod or resting on something
+        - handheld
+    validations:
+      required: true
+  - type: input
+    id: distance
+    attributes:
+      label: Roughly how far was the camera from the diver?
+      description: The pose model puts subjects beyond about four metres out of scope, so this matters more than it sounds.
+      placeholder: "about 3 m"
+    validations:
+      required: true
+  - type: input
+    id: resolution
+    attributes:
+      label: Resolution and frame rate
+      description: The tool prints both on the first line of every run.
+      placeholder: "1920x1080, 30 fps"
+    validations:
+      required: true
+  - type: input
+    id: window
+    attributes:
+      label: Window, start and end
+      description: Seconds into the clip. The same window you gave the tool with --from and --to.
+      placeholder: "18 to 38 s"
+    validations:
+      required: true
+  - type: input
+    id: human_pulls
+    attributes:
+      label: Your count, pulls
+      description: A range is fine if you are honestly unsure. Write "0" if there were none.
+      placeholder: "1, or 20 to 21"
+    validations:
+      required: true
+  - type: input
+    id: human_kicks
+    attributes:
+      label: Your count, kicks
+      description: In no fins, one kick is one breaststroke movement, drawing in and driving out.
+      placeholder: "25"
+    validations:
+      required: true
+  - type: input
+    id: tool_counts
+    attributes:
+      label: What the tool said
+      description: The pulls and kicks from the summary for the same window.
+      placeholder: "pulls 1, kicks 26"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: "Run: git rev-parse --short HEAD"
+      placeholder: "bad10f2"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: |
+        Anything that would help someone read the numbers: what the water and
+        light were like, whether the fins left the frame, whether the skeleton
+        sat on the diver all the way through, anything the tool got visibly
+        wrong. Say if you counted more than once and got different answers.
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Before you send
+      options:
+        - label: There is no video, no frame and no name in this issue.
+          required: true
+        - label: If this is someone else's dive, they know it was filmed and analysed.
+          required: true

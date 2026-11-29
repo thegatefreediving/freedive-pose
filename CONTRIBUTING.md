@@ -44,12 +44,29 @@ that reason is printed on every run from then on, so it cannot hide.
 
 ## Counted windows are the most useful thing you can send
 
-The benchmark table in the README is thin: two bifin windows, one counter.
-Nothing is established for DNF or monofin.
+The README carries a table of every window that has been counted by hand and
+how close the tool came. Read it before you start: it says what is established
+and what is not, and it is the thing your count would change.
 
-If you count a window by hand, that is a real contribution. Open an issue with
-the discipline, the camera setup, the window length, your counts, and what the
-tool said. Do not attach the video.
+If you count a window by hand, that is a real contribution. Open an issue using
+the **Counted window** form, which asks for everything the count needs to be
+usable. **Do not attach the video**, and do not name the swimmer.
+
+Three kinds of window help most, in this order:
+
+1. **Monofin.** Nothing at all has been counted. The tool currently runs
+   monofin through the no-fins detector, which is built for a slow single tuck
+   rather than a fast continuous undulation, so there is every reason to think
+   it is wrong and no measurement either way.
+2. **No fins, from a diver who is not already in the table.** What is there
+   now is one person in one clip, so it shares one technique, one body, one
+   camera position and one pool. A second diver is what turns that from
+   encouraging into evidence.
+3. **Bifins, from a recording that is not already in the table.** This is the
+   discipline with the most counted windows and it is still the one where
+   holding a window out of the fitting shows the detector does not yet
+   generalise. New recordings are worth more than new windows from the same
+   footage.
 
 Count after the push-off has settled. The splash hides kicks from you and adds
 them for the detector, which makes that stretch useless for comparison.
@@ -63,6 +80,9 @@ If you add a figure, add it in one place and let all three read it.
 Every figure shown to a person carries its trust label: tested, indication or
 not tested. A video gets screenshotted and shared, and the caption does not
 travel with it, so the label belongs inside the frame.
+[`docs/metrics.md`](docs/metrics.md) is the source for those labels: if a
+figure is not in that file, it does not belong in a report, and a new figure
+goes in there in the same commit that adds it.
 
 ## Watch the overlay before you believe a number
 

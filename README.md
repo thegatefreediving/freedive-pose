@@ -98,6 +98,11 @@ weak sample, not a tested one. Both pulls and kicks in no-fins are
 detector is built for a slow single tuck rather than a fast continuous
 undulation, so expect it to undercount.
 
+Every figure the tool prints carries one of three labels, **tested**,
+**indication** or **not tested**, and [`docs/metrics.md`](docs/metrics.md) says
+for each number what it is, how it is calculated and which label it carries and
+why. If a figure is not in that file it should not be in a report.
+
 **If you count a window, that is the most useful thing you can contribute.**
 Most of all a monofin window, where nothing is established, or a second
 no-fins diver, which is what the result above is missing.
