@@ -106,7 +106,7 @@ def analyse_one(video: Path, discipline: str,
         }]
 
     signals = analyse.compute_signals(track)
-    events = analyse.detect_events(track, signals)
+    events = analyse.detect_events(track, signals, discipline)
     attempts = analyse.segment_attempts(events, discipline)
     analyse.verify_shares(attempts)
 

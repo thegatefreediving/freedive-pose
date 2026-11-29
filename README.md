@@ -68,30 +68,39 @@ and kicks in a window by hand, and the tool has to agree. The bar is at most one
 off per window. Everything in the table below comes from counted windows held in
 a regression set; no other figures are claimed.
 
-| discipline | counted windows | divers | pulls | kicks |
+| discipline | windows | divers | pulls | kicks |
 | --- | --- | --- | --- | --- |
-| bifins | 6 | 4 | **within one on every window** | **off by 5, 16, 16, 6 and 11 on five of six** |
-| DNF | 0 | none | not counted | not counted |
-| monofin | 0 | none | not counted | not counted |
+| bifins | 6 | 4 | **within one on every window** | within one on five of six |
+| no fins | 3 | **1** | within one on two of three | within one on all three |
+| monofin | 0 | none | never counted | never counted |
 
-**Pulls hold up.** Six windows, four divers, two camera setups, every one
-within one of the human count.
+**Bifin pulls are tested.** Four divers, two camera setups, every window
+within one.
 
-**Kicks do not.** Two windows were counted in September and the kick threshold
-was fitted to them. Four more were counted in November, from three other
-recordings, and the detector missed all four in both directions: 20 against 36,
-19 against 35, 39 against 33, 23 against 34. One recording was not enough to
-calibrate on.
+**Bifin kicks: five of six.** The old detector counted the knee angle and had
+been fitted to a single recording: it read 20 where a person counted 36. It
+now counts each swing of the difference between the two legs, with the rhythm
+taken from the footage itself rather than from a setting, and the total error
+across the set fell from 55 to 5. Still labelled **indication**: fitting on
+five windows and measuring on the sixth puts only two of six inside the bar,
+so it is not yet shown to work on footage it was not fitted to.
 
-Every kick figure in the output is therefore labelled **indication**, including
-kicks per minute and the kick rhythm. The cause is measured and written down:
-seen from overhead the knee angle carries only 14 to 37 per cent of its
-spectral energy at the rate a person counts, against 54 to 75 per cent for the
-projected leg length. Replacing the signal is the open work.
+**No fins is a different movement and has its own detector.** One kick is one
+breaststroke draw-in of both legs together. Run through the fin detector it
+read 49 kicks on a window a person counted 3. Counted on both legs together,
+all three windows land inside the bar and hold up when each is held out of the
+fitting. **All three windows are the same diver in one clip**, so they share
+her technique, her body, the camera and the water: an encouraging result on a
+weak sample, not a tested one. Both pulls and kicks in no-fins are
+**indication**.
 
-**If you count a window, in any discipline, that is the most useful thing you
-can contribute.** Especially DNF or monofin, where nothing at all is
-established.
+**Monofin runs through the no-fins detector and has never been counted.** That
+detector is built for a slow single tuck rather than a fast continuous
+undulation, so expect it to undercount.
+
+**If you count a window, that is the most useful thing you can contribute.**
+Most of all a monofin window, where nothing is established, or a second
+no-fins diver, which is what the result above is missing.
 
 ### Running the count test yourself
 

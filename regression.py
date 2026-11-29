@@ -6,7 +6,10 @@ lives in output/counttest/regression-set.json (gitignored: it names real videos
 and real people), one entry per counted window:
 
     [{"label": "...", "video": "videos/x.MOV", "from": 24.0, "to": 48.0,
-      "pulls": 1, "kicks": [20, 21]}]
+      "discipline": "bifins", "pulls": 1, "kicks": [20, 21]}]
+
+`discipline` picks the detector, the same way `analyse.py --discipline` does.
+Leave it out and the window is measured as "unknown".
 
 `kicks`/`pulls` take a number or a [low, high] range (a human count can honestly
 be "20 or 21"). The bar is the README's: at most 1 off per window. An entry may
@@ -99,7 +102,10 @@ def main():
     for entry in entries:
         track, cached = _load_track(entry, args.fresh, cache_dir)
         signals = A.compute_signals(track)
-        events = A.detect_events(track, signals)
+        # Without this the whole set would be measured with the bifin setting,
+        # and a DNF window would be judged by a flutter's detector.
+        events = A.detect_events(track, signals,
+                                 entry.get("discipline", "unknown"))
         counts = {"pulls": sum(1 for e in events if e.kind == "PULL"),
                   "kicks": sum(1 for e in events if e.kind == "KICK")}
         tolerance = int(entry.get("tolerance",

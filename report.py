@@ -43,19 +43,27 @@ TRUST_BLURB = {
 def stroke_trust(discipline: str, kind: str = "PULL") -> str:
     """How far a stroke count can be trusted, per discipline and per kind.
 
-    Pulls hold up: every counted window is within the bar, across four divers
-    and two camera setups.
+    **Bifin pulls are tested.** Six counted windows, four divers, two camera
+    setups, every one inside the bar.
 
-    Kicks do not, and said "tested" for longer than they had earned it. The
-    count test of 29-11 added four bifin windows from three more recordings
-    and the detector missed all four, in both directions: 36 counted against
-    20 found, 35 against 19, 33 against 39, 34 against 23. The September
-    calibration fitted one recording. Until the whole set is inside the bar a
-    kick count is an indication, whatever the discipline.
+    **Bifin kicks are an indication.** Five of the six windows are inside the
+    bar after the detector was rebuilt on 29-11, against one of six before.
+    Leave-one-out, fitting on five windows and measuring on the sixth, puts
+    two of six inside, so it is not yet shown to work on footage it was not
+    fitted to.
+
+    **DNF is an indication at best, for both.** Three counted windows, and all
+    three are the same diver in one clip. The kick detector gets all three
+    inside the bar and holds up under leave-one-out, which is encouraging and
+    is still one diver. The pull count misses one of the three.
+
+    Anything else has never been counted at all.
     """
-    if kind == "KICK":
+    if discipline not in ("bifins", "dnf"):
+        return TRUST_UNTESTED
+    if discipline == "dnf":
         return TRUST_INDICATION
-    return TRUST_TESTED if discipline == "bifins" else TRUST_UNTESTED
+    return TRUST_INDICATION if kind == "KICK" else TRUST_TESTED
 
 
 METRICS = {
@@ -64,10 +72,10 @@ METRICS = {
                  "into the wall are not in it.", TRUST_INDICATION),
     "pulls": ("Pulls", "Hands travelling from a reach to the hips, along the "
                        "body axis.", None),
-    "kicks": ("Kicks", "The knee straightening faster than 42 degrees per "
-                       "second. Two legs within 0.15 s count as one kick. "
-                       "Known to miss and to over-count: see the note at the "
-                       "foot of this page.",
+    "kicks": ("Kicks", "In a fin discipline, each swing of the difference "
+                       "between the two legs. In no-fins, each time both legs "
+                       "draw in together. The rhythm comes from the footage "
+                       "itself, not from a setting.",
               None),
     "turns": ("Turns", "The body axis rotating more than 110 degrees and "
                        "staying turned, with a stroke after it.",
@@ -484,16 +492,17 @@ gives numbers that look exact and mean little.</p>
 <p><strong>How far to trust a number.</strong> Every figure on this page carries
 one of three labels.</p>
 <dl>{trust_rows}</dl>
-<p><strong>Kick counts are an indication, not a measurement.</strong> Six
-bifin windows have been counted by hand across four divers. Pulls come out
-within one on every window. Kicks do not: on the four counted on 29-11 the
-detector read 20 where a person counted 36, 19 against 35, 39 against 33 and
-23 against 34, missing in three and over-counting in one. The thresholds were
-fitted to a single recording in September and do not carry to other footage.
-Anything built on a kick count, including kicks per minute and the kick
-rhythm, inherits that.</p>
-<p>DNF and monofin have never been counted at all, so every figure in those
-disciplines is a hint rather than a measurement.</p>
+<p><strong>Bifins.</strong> Six windows counted by hand across four divers.
+Pulls are within one on every window. Kicks are within one on five of six
+after the detector was rebuilt on 29-11, but fitting on five windows and
+measuring on the sixth only puts two of six inside the bar, so kicks stay an
+indication. Kicks per minute and the kick rhythm inherit that.</p>
+<p><strong>No-fins.</strong> Three windows, and all three are the same diver
+in one clip. Kicks land inside the bar on all three and hold up when each is
+held out of the fitting, which is encouraging and is still one person. Pulls
+miss on one of the three. Everything here is an indication.</p>
+<p><strong>Monofin has never been counted at all</strong>, so every figure in
+that discipline is a hint rather than a measurement.</p>
 <p>Everything was calculated on this machine. No footage was uploaded
 anywhere.</p>
 </div>

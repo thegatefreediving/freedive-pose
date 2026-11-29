@@ -30,7 +30,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from scipy.signal import find_peaks, savgol_filter
+from scipy.signal import butter, filtfilt, find_peaks, savgol_filter
 
 import report
 
@@ -163,6 +163,55 @@ ATTEMPT_MAX_STROKE_GAP_S = 8.0    # silence longer than this ends the attempt
 ATTEMPT_MIN_STROKES = 4           # fewer strokes than this is not an attempt
 GLIDE_MIN_S = 0.8                 # a gap between strokes counts as glide above this
 
+# -- KICK, the rhythm-aware counter (29-11-2026) ---------------------------
+# Seen from overhead the knee barely bends in projection, so the knee angle
+# carries only 14 to 37 per cent of its energy at the rate a person counts.
+# The projected leg length (hip to ankle, over torso) carries 54 to 75 per
+# cent in every counted window, so that is the signal.
+#
+# A flutter is antiphase by definition: one leg up while the other is down.
+# Counting on the DIFFERENCE between the two legs therefore counts strokes and
+# cancels anything both legs do together, which is body roll or a camera that
+# moved, not a kick. Each extreme of that difference is one leg's stroke.
+#
+# Nothing here is a threshold per video or per diver. The rhythm comes from the
+# signal's own autocorrelation and the two numbers below are expressed as
+# fractions of it.
+KICK_PERIOD_MIN_S = 0.40          # fastest plausible cycle, one leg
+KICK_PERIOD_MAX_S = 3.00          # slowest plausible cycle, one leg
+KICK_BAND_OCTAVE = 2.0            # band-pass one octave either side of it
+KICK_OCTAVE_TOLERANCE = 0.80      # prefer the shorter period if it correlates
+                                  # this nearly as well, so a two-stroke cycle
+                                  # is not read as one slow stroke
+# -- KICK, the symmetric kick (DNF, 29-11-2026) ----------------------------
+# A no-fins kick is one breaststroke movement: the legs draw in together and
+# drive out together, slowly and hugely. On an overhead view the mean leg
+# length collapses and springs back, once per kick. Counting the SPEED of that
+# draw-in rather than its depth is what separates a kick from tracking that
+# drifts: a real tuck takes under a second, the drift seen on one window took
+# seven for the same depth.
+#
+# The threshold is a multiple of the signal's own typical rate, so it carries
+# across a diver who is bigger, nearer or filmed at another resolution.
+KICK_TUCK_PROMINENCE_OF_RATE = 4.5
+# A breaststroke kick cannot repeat within a second. Physiology, not a fit.
+KICK_TUCK_MIN_INTERVAL_S = 1.0
+
+# Is this an alternating kick at all? A flutter makes the legs differ more
+# than they move together; a breaststroke or monofin kick moves them as one,
+# and then the difference is noise and counting its extremes invents strokes.
+# The comparison is between the two channels of the same signal, so it needs
+# no absolute scale. Measured: bifin windows sit at 0.6 to 3.9, the counted
+# DNF window at 0.14.
+KICK_ALTERNATION_MIN_RATIO = 0.30
+
+# A cycle holds exactly two strokes, so one cannot follow the last sooner than
+# just over half a cycle. This is geometry, not a fitted number.
+KICK_MIN_SPACING_OF_PERIOD = 0.55
+# The one fitted constant: how far an extreme must stand out of the signal's
+# own swing. Chosen on six counted bifin windows; see docs/metrics.md for how
+# far that does and does not generalise.
+KICK_PROMINENCE_OF_SWING = 0.55
 # -- Disciplines -----------------------------------------------------------
 # What a gap between strokes means depends on the discipline, so the report
 # only ever shows the figure it can defend.
@@ -692,6 +741,9 @@ class Signals:
     axis_flips: int               # 180-degree head/feet swaps undone
     heading_flipped: bool         # whole axis inverted by the swim-direction prior
     heading_agreement: float      # share of moving frames that agreed with the axis
+    leg_length: dict              # torso lengths, hip to ankle, per leg
+    leg_difference: np.ndarray    # left minus right: the flutter, without the
+                                  # part both legs do together
 
 
 def compute_signals(track: Track) -> Signals:
@@ -767,7 +819,16 @@ def compute_signals(track: Track) -> Signals:
     padded = np.pad(axis_angle, (window, window), mode="edge")
     axis_rotation = padded[2 * window:] - padded[:-2 * window]
 
-    return Signals(knee_angle=knee_angle, knee_velocity=knee_velocity,
+    # Projected leg length. A leg swinging out of the camera plane foreshortens,
+    # which is the clearest trace a kick leaves in an overhead view.
+    leg_length = {}
+    for name, hip, ankle in (("left", L_HIP, L_ANKLE), ("right", R_HIP, R_ANKLE)):
+        leg_length[name] = _fill_nan(
+            np.linalg.norm(xy[:, ankle] - xy[:, hip], axis=1) / safe_len)
+    leg_difference = leg_length["left"] - leg_length["right"]
+
+    return Signals(leg_length=leg_length, leg_difference=leg_difference,
+                   knee_angle=knee_angle, knee_velocity=knee_velocity,
                    knee_velocity_legs=knee_velocity_legs,
                    wrist_axial=wrist_axial, axis_angle=axis_angle,
                    axis_rotation=axis_rotation, axis_flips=axis_flips,
@@ -810,6 +871,143 @@ def _confidence(track: Track, frame: int, kind: str, strength: float) -> float:
     return round(float(np.clip(0.4 * strength + 0.6 * quality, 0.0, 1.0)), 3)
 
 
+def _kick_period(signals: list[np.ndarray], fps: float) -> float | None:
+    """Seconds per cycle for one leg, taken from the signal's own rhythm.
+
+    Three things an autocorrelation needs before it can be believed. The
+    signal smoothed first, or frame-to-frame jitter wins at the shortest lag.
+    The search started after the first trough, or the shoulder at lag zero
+    wins. And an octave check, because a clean oscillation correlates with
+    itself just as well at twice its period, which would halve every count.
+    """
+    total = None
+    for raw in signals:
+        x = _smooth(np.asarray(raw, dtype=float), fps)
+        x = x - x.mean()
+        if not np.any(np.abs(x) > 1e-12):
+            continue
+        acf = np.correlate(x, x, mode="full")[len(x) - 1:]
+        if acf[0] <= 0:
+            continue
+        total = acf / acf[0] if total is None else total + acf / acf[0]
+    if total is None or len(total) < 3:
+        return None
+
+    lags = np.arange(len(total)) / fps
+    falling = np.diff(total) < 0
+    rising = np.where(~falling[:-1] & ~falling[1:])[0]
+    start = int(rising[0]) + 1 if len(rising) else 1
+    floor = max(KICK_PERIOD_MIN_S, lags[min(start, len(lags) - 1)])
+    band = (lags >= floor) & (lags <= KICK_PERIOD_MAX_S)
+    if not band.any():
+        band = (lags >= KICK_PERIOD_MIN_S) & (lags <= KICK_PERIOD_MAX_S)
+    if not band.any():
+        return None
+    best = int(np.where(band)[0][int(np.argmax(total[np.where(band)[0]]))])
+
+    while True:
+        half = best // 2
+        if half < start or lags[half] < KICK_PERIOD_MIN_S:
+            break
+        lo = max(half - 2, 0)
+        window = total[lo:half + 3]
+        if len(window) and window.max() >= KICK_OCTAVE_TOLERANCE * total[best]:
+            best = lo + int(np.argmax(window))
+        else:
+            break
+    return float(lags[best])
+
+
+def _bandpass(signal: np.ndarray, fps: float, low: float, high: float) -> np.ndarray:
+    nyquist = fps / 2.0
+    low = max(low / nyquist, 1e-3)
+    high = min(high / nyquist, 0.98)
+    centred = signal - np.mean(signal)
+    if high <= low:
+        return centred
+    b, a = butter(2, [low, high], btype="band")
+    return filtfilt(b, a, centred)
+
+
+def _band_swing(signal: np.ndarray, fps: float) -> tuple[float, float | None]:
+    """The signal's own period, and how far it swings inside that band."""
+    period = _kick_period([signal], fps)
+    if period is None:
+        return 0.0, None
+    f0 = 1.0 / period
+    filtered = _bandpass(signal, fps, f0 / KICK_BAND_OCTAVE, f0 * KICK_BAND_OCTAVE)
+    return float(np.percentile(np.abs(filtered), 75)), period
+
+
+def _alternates(signals: "Signals", fps: float) -> bool:
+    """Do the legs take turns, or move as one?
+
+    A flutter makes them differ more than they move together. A breaststroke
+    or monofin kick moves them as one: the difference is then noise, and
+    counting the extremes of noise invents strokes. The first counted DNF
+    window read 49 kicks that way against a human count of 3.
+
+    Both sides of the comparison are channels of the same signal, so no
+    absolute scale is needed and nothing here is set per video or per diver.
+    """
+    common = (signals.leg_length["left"] + signals.leg_length["right"]) / 2.0
+    apart, _ = _band_swing(signals.leg_difference, fps)
+    together, _ = _band_swing(common, fps)
+    if together <= 0:
+        return apart > 0
+    return apart / together >= KICK_ALTERNATION_MIN_RATIO
+
+
+def _alternating_kicks(track: Track, signals: "Signals") -> list[tuple[int, float]]:
+    """Each extreme of the difference between the legs is one leg's stroke."""
+    if not _alternates(signals, track.fps):
+        return []
+    period = _kick_period([signals.leg_difference], track.fps)
+    if period is None:
+        return []
+    f0 = 1.0 / period
+    filtered = _bandpass(signals.leg_difference, track.fps,
+                         f0 / KICK_BAND_OCTAVE, f0 * KICK_BAND_OCTAVE)
+    swing = float(np.percentile(np.abs(filtered), 75))
+    if swing <= 0:
+        return []
+    spacing = max(1, int(round(KICK_MIN_SPACING_OF_PERIOD * period * track.fps)))
+    found: list[tuple[int, float]] = []
+    for polarity in (filtered, -filtered):
+        peaks, props = find_peaks(polarity,
+                                  prominence=KICK_PROMINENCE_OF_SWING * swing,
+                                  distance=spacing)
+        found.extend(zip(peaks.tolist(), props["prominences"].tolist()))
+    return sorted(found)
+
+
+def _kick_swing(signals: "Signals", fps: float, alternating: bool) -> float:
+    """The typical size of whichever signal the kicks were counted on, so a
+    confidence means the same thing on both routes."""
+    if alternating:
+        swing, _ = _band_swing(signals.leg_difference, fps)
+        return max(swing * 3.0, 1e-9)
+    common = (signals.leg_length["left"] + signals.leg_length["right"]) / 2.0
+    rate = np.abs(np.gradient(_smooth(common, fps)) * fps)
+    return max(float(np.percentile(rate, 75)) * 3.0, 1e-9)
+
+
+def _symmetric_kicks(track: Track, signals: "Signals") -> list[tuple[int, float]]:
+    """One breaststroke kick is one fast draw-in of both legs together."""
+    common = _smooth((signals.leg_length["left"]
+                      + signals.leg_length["right"]) / 2.0, track.fps)
+    # Positive where the legs are shortening, which is the tuck.
+    rate = -np.gradient(common) * track.fps
+    typical = float(np.percentile(np.abs(rate), 75))
+    if typical <= 0:
+        return []
+    peaks, props = find_peaks(
+        rate,
+        prominence=KICK_TUCK_PROMINENCE_OF_RATE * typical,
+        distance=max(1, int(round(KICK_TUCK_MIN_INTERVAL_S * track.fps))))
+    return sorted(zip(peaks.tolist(), props["prominences"].tolist()))
+
+
 def _merge_peaks(peaks: list[tuple[int, float]],
                  window_frames: int) -> list[tuple[int, float]]:
     """Collapse peaks closer together than `window_frames`, keeping the strongest."""
@@ -823,25 +1021,51 @@ def _merge_peaks(peaks: list[tuple[int, float]],
     return merged
 
 
-def detect_events(track: Track, signals: Signals) -> list[Event]:
+def detect_events(track: Track, signals: Signals,
+                  discipline: str = "unknown") -> list[Event]:
     fps = track.fps
     events: list[Event] = []
 
-    # KICK: peaks on the extension phase of each knee, then merged. A symmetric
-    # DNF kick fires both legs at once and collapses to one event; an
-    # alternating bifin flutter keeps them apart and counts both.
-    per_leg: list[tuple[int, float]] = []
-    for velocity in signals.knee_velocity_legs.values():
-        peaks, props = find_peaks(
-            velocity,
-            height=KICK_MIN_ANGULAR_VELOCITY,
-            prominence=KICK_MIN_PROMINENCE,
-            distance=max(1, int(round(KICK_MIN_INTERVAL_S * fps))),
-        )
-        per_leg.extend(zip(peaks.tolist(), props["peak_heights"].tolist()))
+    # KICK. Two movements, two detectors, and the discipline says which.
+    #
+    # A flutter takes turns, so its strokes live in the DIFFERENCE between the
+    # legs: seen from overhead a leg foreshortens whether it swings up or
+    # down, so the two leg-length signals can look in phase even while the
+    # legs alternate, but the difference still swings once per cycle.
+    #
+    # A breaststroke kick moves both legs as one, so that difference is noise.
+    # Counting its extremes read 49 kicks on a window a person counted 3.
+    # There the signal is both legs drawing in together.
+    #
+    # Without a discipline the signal decides, by whether the legs differ more
+    # than they move together.
+    if discipline == "bifins":
+        per_leg = _alternating_kicks(track, signals)
+    elif discipline in ("dnf", "monofin"):
+        per_leg = _symmetric_kicks(track, signals)
+    elif _alternates(signals, fps):
+        per_leg = _alternating_kicks(track, signals)
+    else:
+        per_leg = _symmetric_kicks(track, signals)
+    alternating = discipline == "bifins" or (
+        discipline not in ("dnf", "monofin") and _alternates(signals, fps))
 
-    for peak, height in _merge_peaks(per_leg, int(round(KICK_MERGE_S * fps))):
-        strength = height / (3.0 * KICK_MIN_ANGULAR_VELOCITY)
+    if not per_leg:
+        for velocity in signals.knee_velocity_legs.values():
+            peaks, props = find_peaks(
+                velocity,
+                height=KICK_MIN_ANGULAR_VELOCITY,
+                prominence=KICK_MIN_PROMINENCE,
+                distance=max(1, int(round(KICK_MIN_INTERVAL_S * fps))),
+            )
+            per_leg.extend(zip(peaks.tolist(), props["peak_heights"].tolist()))
+        per_leg = _merge_peaks(per_leg, int(round(KICK_MERGE_S * fps)))
+
+    strength_scale = None
+    for peak, height in per_leg:
+        # Prominences are deg/s on the per-knee route and torso lengths on the
+        # difference route, so each is scaled against its own typical swing.
+        strength = height / max(_kick_swing(signals, fps, alternating), 1e-9)
         events.append(Event(int(peak), track.time_of(int(peak)), "KICK",
                             _confidence(track, int(peak), "KICK", strength)))
 
@@ -1991,7 +2215,7 @@ def main() -> None:
             print(f"Heads-up: only {signals.heading_agreement * 100:.0f}% of moving frames"
                   " agree with the head direction. The axis, and with it the pull")
             print("  count, is less certain than usual on this clip.")
-        events = detect_events(track, signals)
+        events = detect_events(track, signals, args.discipline)
         write_events_csv(args.out_dir / f"{stem}-events.csv", events)
 
         attempts = segment_attempts(events, args.discipline)
