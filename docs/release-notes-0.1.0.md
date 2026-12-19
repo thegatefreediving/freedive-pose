@@ -1,6 +1,6 @@
 # freedive-pose 0.1.0
 
-Draft. Not released yet: no tag and no GitHub release exist for this version.
+Released on 19 December 2026 as `v0.1.0`.
 
 The first release of a tool that has been used on real training sessions at The
 Gate Freediving since September 2026. It is published at the point where the
