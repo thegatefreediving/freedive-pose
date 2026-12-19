@@ -1,0 +1,35 @@
+cff-version: 1.2.0
+title: freedive-pose
+message: >-
+  If you use this software in your research, please cite it
+  using the metadata below.
+type: software
+authors:
+  - given-names: Liam
+    family-names: Pleijers
+    affiliation: The Gate Freediving
+  - name: The Gate Freediving
+    city: Dahab
+    country: EG
+    website: "https://thegatefreediving.com/"
+repository-code: "https://github.com/thegatefreediving/freedive-pose"
+url: "https://thegatefreediving.com/blog/freediving-video-analysis/"
+abstract: >-
+  Pose analysis for pool freediving. It reads an overhead video of a
+  dynamic length and returns every pull, kick and turn with a
+  timestamp, the glide between strokes, the kick rhythm, and how the
+  tempo changes from the start of an attempt to the finish. It runs
+  entirely on one machine: no video, frame or body landmark leaves it.
+  Counts are checked against windows counted by hand, and every figure
+  the tool reports carries a label saying how far that check goes.
+keywords:
+  - freediving
+  - pose-estimation
+  - biomechanics
+  - sports-analytics
+  - swimming
+  - video-analysis
+  - mediapipe
+license: Apache-2.0
+version: 0.1.0
+date-released: "2026-12-19"

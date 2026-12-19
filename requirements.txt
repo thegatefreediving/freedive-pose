@@ -27,7 +27,7 @@
 #    one bifin window moving from 37 kicks to 31. A clean install on
 #    opencv-contrib-python 5.0.0.93 alone reproduces the regression exactly.
 #    Upgrading OpenCV is therefore a detection change: rerun
-#    `regressie.py --vers` on the new version before trusting a number.
+#    `regression.py --fresh` on the new version before trusting a number.
 mediapipe==0.10.35
 opencv-contrib-python==5.0.0.93
 scipy==1.18.1

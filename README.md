@@ -1,6 +1,6 @@
 # freedive-pose
 
-Built at The Gate Freediving, Dahab.
+Built at [The Gate Freediving](https://thegatefreediving.com/), Dahab.
 
 Pose analysis for pool freediving. Point it at a video of a dynamic length and it
 returns a timeline of every pull, kick and turn, the glide between them, and how
@@ -9,9 +9,47 @@ laptop. No video, frame or body landmark ever leaves the machine. The pose
 library underneath does try to send Google anonymous usage statistics; what that
 contains, and what it cannot contain, is under Privacy.
 
-It is a measuring instrument, not a coach. It counts; you interpret.
+![A freediver in bifins seen from above, swimming left along a pool lane, with
+the body drawn over him in green lines and joints. A panel in the top left reads
+21.9 seconds into the attempt, lap 1, 3 pulls, 53 kicks, each with a label saying
+how far it can be trusted. A timeline along the bottom marks every stroke.](docs/img/overlay.jpg)
 
-The tool is free and stays free. If it saves you some counting, you can [buy me a coffee](https://www.buymeacoffee.com/liampleijers).
+It is a measuring instrument, not a coach. It counts; you interpret. Every figure
+carries a label saying how far it has been checked against a human count:
+**tested**, **indication** or **not tested**. Nothing is sold to you as more
+certain than it is.
+
+**See the output before installing anything:** the
+[sample report](docs/sample/report.html) from the dive above, with the
+[attempts](docs/sample/attempts.csv) and [events](docs/sample/events.csv) tables
+beside it. GitHub shows the HTML as source; to read it as a page, download it or
+open it through [htmlpreview](https://htmlpreview.github.io/?https://github.com/thegatefreediving/freedive-pose/blob/main/docs/sample/report.html).
+
+![One page of the report: the attempt's duration, pulls, kicks and turns as large
+figures, each with an explanation and a trust label, then a timeline of strokes, the
+rates per minute, and a table of the start, middle and end of the attempt.](docs/img/report.jpg)
+
+## Quickstart
+
+For anyone comfortable with a terminal. The longer, click-only instructions for
+both macOS and Windows are under Install.
+
+```bash
+git clone https://github.com/thegatefreediving/freedive-pose.git && cd freedive-pose
+python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python analyse.py your-video.mp4 --discipline bifins
+```
+
+The first run downloads the pose model once, about 30 MB. Everything lands in
+`output/`: open `output/your-video-report.html` in a browser. Add `--no-video`
+to skip rendering the overlay, which is most of the running time.
+
+The double-click route below opens the report for you; running `analyse.py`
+directly does not.
+
+The tool is free and stays free. If it saves you some counting, you can
+[buy me a coffee](https://www.buymeacoffee.com/liampleijers), or come and dive
+with us at [The Gate Freediving](https://thegatefreediving.com/) in Dahab.
 
 ## What it measures
 
@@ -130,9 +168,14 @@ has to be rerun through `regression.py` first. See `CONTRIBUTING.md`.
 
 ## Install
 
-**Tested on:** macOS on Apple silicon, and Windows 11 x64, both with Python
-3.14. Linux is not tested: the dependencies are cross-platform but nobody has
-run it there, so treat it as unknown rather than supported.
+**Python 3.12 or newer.** The counted windows come out identical on 3.12, 3.13
+and 3.14, and so does the pose extraction itself. **Python 3.11 does not work:**
+the pinned SciPy needs 3.12 or newer, so the install refuses rather than
+misbehaving.
+
+**Tested on:** macOS on Apple silicon and Windows 11 x64. Linux is **not
+tested**: every pin has a Linux wheel, so nothing is known to prevent it, but
+nobody has run it there and no number from it has been checked.
 
 About 1 GB of space and ten minutes. No terminal knowledge.
 
@@ -160,7 +203,7 @@ python3 -m venv .venv
 
 ### Windows
 
-1. **Install Python 3.14 from [python.org](https://www.python.org/downloads/).**
+1. **Install Python 3.12 or newer from [python.org](https://www.python.org/downloads/).**
    On the first screen of the installer, **tick "Add python.exe to PATH"**. If
    you miss it, `python` will not be found and only the `py` launcher works,
    which is fine as long as you use it as below.
@@ -169,12 +212,12 @@ python3 -m venv .venv
    inside the folder:
 
    ```powershell
-   py -3.14 -m venv .venv
+   py -3 -m venv .venv
    .venv\Scripts\python.exe -m pip install -r requirements.txt
    ```
 
-   `py -3.14` works whether or not Python is on PATH. With the box ticked,
-   `python -m venv .venv` does the same.
+   `py -3` works whether or not Python is on PATH, and picks your newest
+   version. With the box ticked, `python -m venv .venv` does the same.
 4. **Install ffmpeg** if the installer said it was missing:
 
    ```powershell
@@ -208,10 +251,11 @@ The report opens by itself when it finishes. Everything else lands in `output/`.
 - **MediaPipe 1.0.1 crashes on macOS on Apple silicon.** The pose graph aborts
   on startup, in every running mode and with the CPU delegate forced. 0.10.35
   is the newest version that runs here.
-- **The Python 3.14 wheels ship the Tasks API only.** The old
-  `mediapipe.solutions.pose` interface, and with it `model_complexity`, is not
-  in them. The "heavy" model bundle is the same network `model_complexity=2`
-  used to select.
+- **The wheels ship the Tasks API only.** The old `mediapipe.solutions.pose`
+  interface, and with it `model_complexity`, is not in them. Checked on Python
+  3.12, 3.13 and 3.14: it is absent from all three, so this is the package
+  rather than one Python version. The "heavy" model bundle is the same network
+  `model_complexity=2` used to select.
 
 - **OpenCV is pinned on `opencv-contrib-python`, not `opencv-python`.**
   MediaPipe depends on the contrib package without naming a version, so a pin
